@@ -1,0 +1,65 @@
+# OrbStack Zero-Copy & 0-RTT Binary Mux Socket Proxy Stack
+#
+# 1) Start host-side daemon on macOS:
+#      ./orb-sockd --mux-listen tcp://127.0.0.1:17440 -c examples/host.conf
+#
+# 2) Start guest-side proxy + containers in OrbStack:
+#      docker compose up -d
+#
+# All inter-container sockets stay on native Linux tmpfs/volume inside the OrbStack VM
+# (0 VirtioFS boundary penalty, Linux splice(2) zero-copy + optional SCM_RIGHTS fdpass).
+# Host <-> Container sockets share ONE persistent ORBMUX v1 binary tunnel (0-RTT, no HTTP).
+
+services:
+  orb-sockd-guest:
+    build: .
+    container_name: orb-sockd-guest
+    restart: unless-stopped
+    # Connect to macOS host orb-sockd over OrbStack's high-speed virtual network
+    command:
+      - "--mux-connect"
+      - "tcp://host.orb.internal:17440"
+      - "-c"
+      - "/etc/orb-sockd/guest.conf"
+      - "-s"
+      - "/run/orb-sockets/ctl.sock"
+    volumes:
+      - ./examples/guest.conf:/etc/orb-sockd/guest.conf:ro
+      # Native Linux volume inside OrbStack VM (full AF_UNIX support, zero VirtioFS overhead)
+      - orb_sockets:/run/orb-sockets
+      - backend_sockets:/run/backend-sockets
+    extra_hosts:
+      - "host.orb.internal:host-gateway"
+
+  # Example Producer Container: listens on its own isolated Unix socket
+  backend-svc:
+    image: alpine:3.21
+    container_name: orb-backend-svc
+    command: ["sh", "-c", "apk add --no-cache socat >/dev/null && exec socat UNIX-LISTEN:/run/backend-sockets/app.sock,fork,reuseaddr,mode=0666 EXEC:'cat'"]
+    volumes:
+      - backend_sockets:/run/backend-sockets
+
+  # Example Consumer Container: sees ONLY /run/orb-sockets (both host & container sockets!)
+  client-app:
+    image: alpine:3.21
+    container_name: orb-client-app
+    depends_on:
+      - orb-sockd-guest
+      - backend-svc
+    command: ["sleep", "infinity"]
+    volumes:
+      - orb_sockets:/run/orb-sockets
+
+volumes:
+  orb_sockets:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=16m,mode=0777
+  backend_sockets:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=16m,mode=0777

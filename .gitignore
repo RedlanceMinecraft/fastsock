@@ -1,0 +1,24 @@
+# Build outputs
+orb-sockd
+liborb_fastsock.dylib
+liborb_fastsock.so
+*.o
+*.dSYM/
+tests/bench_native
+tests/unmodified_http_app
+
+# Local stack staging and sibling forks
+dist/
+forks/
+
+# krun-proto compiled binaries and rootfs
+krun-proto/orb_krun
+krun-proto/orb_krun_fork
+krun-proto/host_bench
+krun-proto/dax_host
+krun-proto/rootfs/
+
+# OS / editor noise
+.DS_Store
+*.swp
+__pycache__/
