@@ -2020,9 +2020,9 @@ static bool verify_dax_mount(const char *path) {
         char fstype[64] = {0}, src[128] = {0}, sopts[256] = {0};
         if (sscanf(after, "%63s %127s %255s", fstype, src, sopts) >= 1) {
             best_len = mplen;
-            strncpy(best_mp, mp, sizeof(best_mp) - 1);
-            strncpy(best_fstype, fstype, sizeof(best_fstype) - 1);
-            strncpy(best_super_opts, sopts, sizeof(best_super_opts) - 1);
+            snprintf(best_mp, sizeof(best_mp), "%s", mp);
+            snprintf(best_fstype, sizeof(best_fstype), "%s", fstype);
+            snprintf(best_super_opts, sizeof(best_super_opts), "%s", sopts);
         }
     }
     fclose(f);
