@@ -84,6 +84,7 @@ typedef struct {
 typedef struct {
     int fd;
     bool nonblock;
+    pthread_mutex_t db_mu;
     orb_shm_chan_t shm;
     char dax_unlink_path[256];
 } fast_conn_t;
@@ -105,6 +106,7 @@ static char g_rv_dir[64] = FASTSOCK_DIR_DEF;
 static char g_dax_dir[160] = {0};
 static uint32_t g_vsock_base = FASTSOCK_VSOCK_BASE_DEF;
 static _Atomic uint32_t g_dax_seq = 0;
+static int g_spin_iters = FASTSOCK_SPIN_READ;
 
 /* ---------- Real OS Symbol Forwarding ---------- */
 
@@ -182,10 +184,28 @@ static void fastsock_ctor(void) {
         unsigned long v = strtoul(vb, NULL, 10);
         if (v > 0 && v < 60000000UL) g_vsock_base = (uint32_t)v;
     }
+    const char *sp = getenv("ORB_FASTSOCK_SPIN");
+    if (sp && sp[0] != '\0') {
+        char *endp = NULL;
+        long v = strtol(sp, &endp, 10);
+        if (endp && endp != sp && v >= 0 && v <= 10000000L) g_spin_iters = (int)v;
+    }
     const char *dbg = getenv("ORB_FASTSOCK_DEBUG");
     if (dbg && dbg[0] == '1') g_debug = true;
     (void)mkdir(g_rv_dir, 0777);
     (void)chmod(g_rv_dir, 0777);
+}
+
+static fast_conn_t *fast_conn_alloc(void) {
+    fast_conn_t *c = calloc(1, sizeof(*c));
+    if (c) pthread_mutex_init(&c->db_mu, NULL);
+    return c;
+}
+
+static void fast_conn_free(fast_conn_t *c) {
+    if (!c) return;
+    pthread_mutex_destroy(&c->db_mu);
+    free(c);
 }
 
 static inline fast_conn_t *fast_get(int fd) {
@@ -283,9 +303,15 @@ static inline void wake_peer_tx(fast_conn_t *c) {
     }
 }
 
-static void drain_doorbell(int fd) {
+static bool drain_doorbell(int fd) {
     uint8_t buf[64];
-    while (REAL_CALL(recv, fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {}
+    for (;;) {
+        ssize_t r = REAL_CALL(recv, fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (r > 0) continue;
+        if (r == 0) return true; /* peer closed doorbell socket */
+        if (errno == EINTR) continue;
+        return false;
+    }
 }
 
 static int read_exact_timeout(int fd, void *buf, size_t n, int timeout_ms) {
@@ -408,6 +434,7 @@ static inline size_t fast_shm_read_chunk(fast_conn_t *c, uint8_t *dst, size_t le
 static ssize_t fast_shm_write(fast_conn_t *c, const void *buf, size_t len) {
     if (len == 0) return 0;
 
+    bool spun = false;
     for (;;) {
         if (atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
             errno = EPIPE;
@@ -422,33 +449,55 @@ static ssize_t fast_shm_write(fast_conn_t *c, const void *buf, size_t len) {
             errno = EAGAIN;
             return -1;
         }
-        /* Adaptive spin before sleeping on doorbell */
-        for (int sp = 0; sp < FASTSOCK_SPIN_WRITE; sp++) {
-            orb_cpu_relax();
-            n = fast_shm_write_chunk(c, (const uint8_t *)buf, len);
-            if (n > 0) {
-                wake_peer_rx(c);
-                return (ssize_t)n;
-            }
-            if (atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
-                errno = EPIPE;
-                return -1;
+        /* Adaptive spin once per blocking call before sleeping on doorbell */
+        if (!spun) {
+            spun = true;
+            for (int sp = 0; sp < g_spin_iters; sp++) {
+                orb_cpu_relax();
+                n = fast_shm_write_chunk(c, (const uint8_t *)buf, len);
+                if (n > 0) {
+                    wake_peer_rx(c);
+                    return (ssize_t)n;
+                }
+                if (atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
+                    errno = EPIPE;
+                    return -1;
+                }
             }
         }
-        /* Race-free sleep until peer consumes from ring */
+        /* Race-free sleep (0% idle CPU, synchronized with sibling RX thread via db_mu) */
+        pthread_mutex_lock(&c->db_mu);
         atomic_store_explicit(c->shm.tx_self_waiting, 1, memory_order_seq_cst);
+        pthread_mutex_unlock(&c->db_mu);
         wake_peer_rx(c);
         size_t avail = 0;
         (void)orb_shm_write_acquire(&c->shm, &avail);
         if (avail > 0 || atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
-            atomic_store_explicit(c->shm.tx_self_waiting, 0, memory_order_release);
+            pthread_mutex_lock(&c->db_mu);
+            atomic_store_explicit(c->shm.tx_self_waiting, 0, memory_order_seq_cst);
+            pthread_mutex_unlock(&c->db_mu);
             continue;
         }
         struct pollfd pfd = { .fd = c->fd, .events = POLLIN };
-        int pr = REAL_CALL(poll, &pfd, 1, 5);
+        int pr = REAL_CALL(poll, &pfd, 1, -1);
+        bool peer_closed = false;
+        pthread_mutex_lock(&c->db_mu);
         atomic_store_explicit(c->shm.tx_self_waiting, 0, memory_order_seq_cst);
-        if (pr > 0 && atomic_load_explicit(c->shm.rx_self_sleeping, memory_order_acquire) == 0) {
-            drain_doorbell(c->fd);
+        if (pr > 0) {
+            if (atomic_load_explicit(c->shm.rx_self_sleeping, memory_order_seq_cst) == 0) {
+                peer_closed = drain_doorbell(c->fd);
+            } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+                peer_closed = true;
+            } else if (pfd.revents & POLLHUP) {
+                uint8_t peek;
+                if (REAL_CALL(recv, c->fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+                    peer_closed = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&c->db_mu);
+        if (peer_closed) {
+            atomic_store_explicit(&c->shm.ctrl->closed, 1, memory_order_release);
         }
     }
 }
@@ -456,6 +505,7 @@ static ssize_t fast_shm_write(fast_conn_t *c, const void *buf, size_t len) {
 static ssize_t fast_shm_read(fast_conn_t *c, void *buf, size_t len) {
     if (len == 0) return 0;
 
+    bool spun = false;
     for (;;) {
         size_t n = fast_shm_read_chunk(c, (uint8_t *)buf, len);
         if (n > 0) {
@@ -475,34 +525,56 @@ static ssize_t fast_shm_read(fast_conn_t *c, void *buf, size_t len) {
             errno = EAGAIN;
             return -1;
         }
-        /* Adaptive spin (gives <1 us RPC wakeup without hitting kernel!) */
-        for (int sp = 0; sp < FASTSOCK_SPIN_READ; sp++) {
-            orb_cpu_relax();
-            n = fast_shm_read_chunk(c, (uint8_t *)buf, len);
-            if (n > 0) {
-                wake_peer_tx(c);
-                return (ssize_t)n;
-            }
-            if (atomic_load_explicit(c->shm.rx_eof, memory_order_acquire) != 0 ||
-                atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
-                break;
+        /* Adaptive spin once per blocking call (sub-us RPC without burning idle CPU) */
+        if (!spun) {
+            spun = true;
+            for (int sp = 0; sp < g_spin_iters; sp++) {
+                orb_cpu_relax();
+                n = fast_shm_read_chunk(c, (uint8_t *)buf, len);
+                if (n > 0) {
+                    wake_peer_tx(c);
+                    return (ssize_t)n;
+                }
+                if (atomic_load_explicit(c->shm.rx_eof, memory_order_acquire) != 0 ||
+                    atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
+                    break;
+                }
             }
         }
-        /* Race-free sleep (0% idle CPU) */
+        /* Race-free sleep (0% idle CPU, synchronized with sibling TX thread via db_mu) */
+        pthread_mutex_lock(&c->db_mu);
         atomic_store_explicit(c->shm.rx_self_sleeping, 1, memory_order_seq_cst);
+        pthread_mutex_unlock(&c->db_mu);
         size_t avail = 0;
         (void)orb_shm_read_acquire(&c->shm, &avail);
         if (avail > 0 ||
             atomic_load_explicit(c->shm.rx_eof, memory_order_acquire) != 0 ||
             atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
-            atomic_store_explicit(c->shm.rx_self_sleeping, 0, memory_order_release);
+            pthread_mutex_lock(&c->db_mu);
+            atomic_store_explicit(c->shm.rx_self_sleeping, 0, memory_order_seq_cst);
+            pthread_mutex_unlock(&c->db_mu);
             continue;
         }
         struct pollfd pfd = { .fd = c->fd, .events = POLLIN };
-        int pr = REAL_CALL(poll, &pfd, 1, 5);
+        int pr = REAL_CALL(poll, &pfd, 1, -1);
+        bool peer_closed = false;
+        pthread_mutex_lock(&c->db_mu);
         atomic_store_explicit(c->shm.rx_self_sleeping, 0, memory_order_seq_cst);
-        if (pr > 0 && atomic_load_explicit(c->shm.tx_self_waiting, memory_order_acquire) == 0) {
-            drain_doorbell(c->fd);
+        if (pr > 0) {
+            if (atomic_load_explicit(c->shm.tx_self_waiting, memory_order_seq_cst) == 0) {
+                peer_closed = drain_doorbell(c->fd);
+            } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+                peer_closed = true;
+            } else if (pfd.revents & POLLHUP) {
+                uint8_t peek;
+                if (REAL_CALL(recv, c->fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+                    peer_closed = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&c->db_mu);
+        if (peer_closed) {
+            atomic_store_explicit(c->shm.rx_eof, 1, memory_order_release);
         }
     }
 }
@@ -670,9 +742,9 @@ static int accept_common(int fd, struct sockaddr *addr, socklen_t *addrlen, int 
                 REAL_CALL(close, cfd);
                 continue;
             }
-            fast_conn_t *c = calloc(1, sizeof(*c));
+            fast_conn_t *c = fast_conn_alloc();
             if (!c || orb_shm_attach(&c->shm, shm_fd, false) < 0) {
-                free(c);
+                fast_conn_free(c);
                 REAL_CALL(close, shm_fd);
                 REAL_CALL(close, cfd);
                 continue;
@@ -720,13 +792,13 @@ static int accept_common(int fd, struct sockaddr *addr, socklen_t *addrlen, int 
             }
             char full_path[256];
             snprintf(full_path, sizeof(full_path), "%s/%s", g_dax_dir, hello.name);
-            fast_conn_t *c = calloc(1, sizeof(*c));
+            fast_conn_t *c = fast_conn_alloc();
             if (!c || orb_shm_open_dax(&c->shm, full_path, 0, false) < 0) {
                 if (g_debug) {
                     fprintf(stderr, "[liborb_fastsock] DAX open failed (%s): %s\n",
                             full_path, strerror(errno));
                 }
-                free(c);
+                fast_conn_free(c);
                 REAL_CALL(close, cfd);
                 continue;
             }
@@ -743,7 +815,7 @@ static int accept_common(int fd, struct sockaddr *addr, socklen_t *addrlen, int 
             uint8_t ack = 'A';
             if (write_exact(cfd, &ack, 1) < 0) {
                 orb_shm_close(&c->shm);
-                free(c);
+                fast_conn_free(c);
                 REAL_CALL(close, cfd);
                 continue;
             }
@@ -817,7 +889,7 @@ static int orb_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
                 memcpy(rsun.sun_path, rv_path, n);
 
                 if (REAL_CALL(connect, rfd, (struct sockaddr *)&rsun, sizeof(rsun)) == 0) {
-                    fast_conn_t *c = calloc(1, sizeof(*c));
+                    fast_conn_t *c = fast_conn_alloc();
                     if (c && orb_shm_create(&c->shm, ORB_SHM_DEFAULT_SZ) == 0) {
                         if (fast_send_fd(rfd, c->shm.shm_fd) == 0) {
                             uint8_t ack = 0;
@@ -838,7 +910,7 @@ static int orb_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
                         }
                         orb_shm_close(&c->shm);
                     }
-                    free(c);
+                    fast_conn_free(c);
                 }
                 REAL_CALL(close, rfd);
             }
@@ -871,7 +943,7 @@ static int orb_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
                         char full_path[256];
                         snprintf(full_path, sizeof(full_path), "%s/%s", g_dax_dir, hello.name);
 
-                        fast_conn_t *c = calloc(1, sizeof(*c));
+                        fast_conn_t *c = fast_conn_alloc();
                         if (c && orb_shm_open_dax(&c->shm, full_path, ORB_SHM_DEFAULT_SZ, true) == 0) {
                             uint8_t ack = 0;
                             if (write_exact(rfd, &hello, sizeof(hello)) == 0 &&
@@ -896,7 +968,7 @@ static int orb_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
                             orb_shm_close(&c->shm);
                             (void)unlink(full_path);
                         }
-                        free(c);
+                        fast_conn_free(c);
                     }
                 }
                 REAL_CALL(close, rfd);
@@ -1006,7 +1078,7 @@ static int orb_close(int fd) {
             wake_peer_tx(c);
             orb_shm_close(&c->shm);
             if (c->dax_unlink_path[0] != '\0') (void)unlink(c->dax_unlink_path);
-            free(c);
+            fast_conn_free(c);
         }
         pthread_mutex_lock(&g_meta_mu);
         fast_listener_t *L = g_listeners[fd];
@@ -1065,14 +1137,55 @@ static int orb_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     if (ready > 0) return ready;
     if (!has_shm) return REAL_CALL(poll, fds, nfds, timeout);
 
-    /* Arm doorbell wakeups and sleep briefly */
+    /* Arm doorbell wakeups (synchronized via db_mu) and re-check before sleeping */
     for (nfds_t i = 0; i < nfds; i++) {
         fast_conn_t *c = fast_get(fds[i].fd);
-        if (c && (fds[i].events & POLLIN)) {
+        if (!c) continue;
+        pthread_mutex_lock(&c->db_mu);
+        if (fds[i].events & POLLIN) {
             atomic_store_explicit(c->shm.rx_self_sleeping, 1, memory_order_seq_cst);
         }
+        if (fds[i].events & POLLOUT) {
+            atomic_store_explicit(c->shm.tx_self_waiting, 1, memory_order_seq_cst);
+        }
+        pthread_mutex_unlock(&c->db_mu);
     }
-    int pr = REAL_CALL(poll, fds, nfds, (timeout < 0 || timeout > 5) ? 5 : timeout);
+    ready = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        fast_conn_t *c = fast_get(fds[i].fd);
+        if (!c) continue;
+        if (fds[i].events & POLLIN) {
+            size_t av = 0;
+            (void)orb_shm_read_acquire(&c->shm, &av);
+            if (av > 0 || atomic_load_explicit(c->shm.rx_eof, memory_order_acquire) != 0 ||
+                atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
+                fds[i].revents |= POLLIN;
+            }
+        }
+        if (fds[i].events & POLLOUT) {
+            size_t av = 0;
+            (void)orb_shm_write_acquire(&c->shm, &av);
+            if (av > 0) fds[i].revents |= POLLOUT;
+        }
+        if (fds[i].revents != 0) ready++;
+    }
+    if (ready > 0) {
+        for (nfds_t i = 0; i < nfds; i++) {
+            fast_conn_t *c = fast_get(fds[i].fd);
+            if (!c) continue;
+            pthread_mutex_lock(&c->db_mu);
+            if (fds[i].events & POLLIN) {
+                atomic_store_explicit(c->shm.rx_self_sleeping, 0, memory_order_seq_cst);
+            }
+            if (fds[i].events & POLLOUT) {
+                atomic_store_explicit(c->shm.tx_self_waiting, 0, memory_order_seq_cst);
+            }
+            pthread_mutex_unlock(&c->db_mu);
+        }
+        return ready;
+    }
+
+    int pr = REAL_CALL(poll, fds, nfds, timeout);
     ready = 0;
     for (nfds_t i = 0; i < nfds; i++) {
         fast_conn_t *c = fast_get(fds[i].fd);
@@ -1080,13 +1193,30 @@ static int orb_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        atomic_store_explicit(c->shm.rx_self_sleeping, 0, memory_order_release);
-        if (fds[i].revents & POLLIN) drain_doorbell(c->fd);
+        short rev = fds[i].revents;
+        bool peer_closed = false;
+        pthread_mutex_lock(&c->db_mu);
+        if (fds[i].events & POLLIN) {
+            atomic_store_explicit(c->shm.rx_self_sleeping, 0, memory_order_seq_cst);
+        }
+        if (fds[i].events & POLLOUT) {
+            atomic_store_explicit(c->shm.tx_self_waiting, 0, memory_order_seq_cst);
+        }
+        if ((rev & (POLLIN | POLLHUP)) &&
+            atomic_load_explicit(c->shm.rx_self_sleeping, memory_order_seq_cst) == 0 &&
+            atomic_load_explicit(c->shm.tx_self_waiting, memory_order_seq_cst) == 0) {
+            peer_closed = drain_doorbell(c->fd);
+        }
+        pthread_mutex_unlock(&c->db_mu);
+        if (peer_closed) {
+            atomic_store_explicit(c->shm.rx_eof, 1, memory_order_release);
+        }
         fds[i].revents = 0;
         if (fds[i].events & POLLIN) {
             size_t av = 0;
             (void)orb_shm_read_acquire(&c->shm, &av);
-            if (av > 0 || atomic_load_explicit(c->shm.rx_eof, memory_order_acquire) != 0) {
+            if (av > 0 || atomic_load_explicit(c->shm.rx_eof, memory_order_acquire) != 0 ||
+                atomic_load_explicit(&c->shm.ctrl->closed, memory_order_acquire) != 0) {
                 fds[i].revents |= POLLIN;
             }
         }

@@ -27,7 +27,7 @@ All benchmarks verify data integrity end-to-end.
 | **`liborb_fastsock` Cross-VM DAX (unmodified TCP client ↔ Linux VM)** | **`297.54 Gbps` (`35,470 MiB/s`)** | **`0.38 / 0.83 µs`** | `hv_vm_map` DAX ring + `vsock` doorbell (`389 µs` cold wakeup after 200 ms sleep) |
 | Raw `orb_shm_ring` Cross-VM DAX (2 GiB duplex, XOR-verified) | `849.29 Gbps` (`101,243 MiB/s`) | `0.21 / 0.29 µs` (`64B: 0.12 µs`) | L2-resident 2 MiB ring across `hv_vm_map` |
 | `liborb_fastsock` Container ↔ Container (unmodified HTTP/1.1) | `409.8 Gbps` | `0.67 µs` | vs `118.9 Gbps / 38.8 µs` kernel TCP |
-| `liborb_fastsock` macOS ↔ macOS (unmodified HTTP/1.1) | `125–171 Gbps` | `1.21–1.42 µs` | vs `41.1 Gbps / 14.62 µs` kernel TCP |
+| `liborb_fastsock` macOS ↔ macOS (unmodified HTTP/1.1) | `244–287 Gbps` | `0.96–1.08 µs` | vs `41.1 Gbps / 14.62 µs` kernel TCP; 16 idle conns = `0.008%` CPU |
 
 > **Honest performance notes:**
 > - Cross-VM `297–849 Gbps` is achieved because the 2 MiB ring stays inside the M4 Pro's 16 MiB shared L2 cache (400+ GB/s) and `hv_vm_map` maps identical physical addresses into both macOS and the Linux vCPU — zero syscalls and zero VM-exits on the hot path. Real workloads streaming cold multi-GB datasets or parsing HTTP/JSON/Protobuf will be bounded by application CPU and LPDDR5X bandwidth (~273 GB/s), not the VM boundary.
@@ -104,6 +104,7 @@ Set `ORB_FASTSOCK_DEBUG=1` to verify upgrade logs (`upgraded fd=... via cross-VM
 | `ORB_FASTSOCK_DIR` | `/tmp/orb_fastsock` | Same-OS rendezvous directory (`SCM_RIGHTS` mode) |
 | `ORB_FASTSOCK_DAX_DIR` | *(unset)* | Shared `virtio-fs -o dax` directory for cross-VM `hv_vm_map` rings |
 | `ORB_FASTSOCK_VSOCK_BASE` | `17000` | Base `AF_VSOCK` port (`vsock_port = base + tcp_port`) |
+| `ORB_FASTSOCK_SPIN` | `65536` | Adaptive spin iterations before sleeping in `poll(-1)` (`0` = pure interrupt mode) |
 | `ORB_FASTSOCK_DEBUG` | `0` | Set to `1` to log socket upgrades and fallbacks to `stderr` |
 
 ## Architecture & Research Notes
