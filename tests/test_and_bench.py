@@ -74,8 +74,8 @@ def start_unix_echo_server(path: str, mode: str = "echo"):
                     if not d:
                         break
                     conn.sendall(d)
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"[echo-server:{mode}] OSError: {e!r}", file=sys.stderr, flush=True)
         finally:
             conn.close()
 
@@ -221,7 +221,8 @@ def run_tests():
                 if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
                     fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
             assert len(fds) == 1, f"expected 1 passed FD, got {len(fds)}"
-            direct_fd_sock = socket.socket(fileno=fds[0])
+            direct_fd_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, fileno=fds[0])
+            direct_fd_sock.setblocking(True)
             test_blob = b"zero-hop-direct-kernel-socket" * 1000
             direct_fd_sock.sendall(test_blob)
             assert recv_exact(direct_fd_sock, len(test_blob)) == test_blob
