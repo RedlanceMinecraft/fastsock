@@ -115,7 +115,7 @@ static void run_backend_process(const char *sock_path) {
     struct sockaddr_un su;
     memset(&su, 0, sizeof(su));
     su.sun_family = AF_UNIX;
-    strncpy(su.sun_path, sock_path, sizeof(su.sun_path) - 1);
+    snprintf(su.sun_path, sizeof(su.sun_path), "%s", sock_path);
     if (bind(lfd, (struct sockaddr *)&su, sizeof(su)) < 0 || listen(lfd, 4096) < 0) {
         perror("backend bind/listen");
         _exit(3);
@@ -204,7 +204,7 @@ static int connect_unix(const char *path) {
     struct sockaddr_un su;
     memset(&su, 0, sizeof(su));
     su.sun_family = AF_UNIX;
-    strncpy(su.sun_path, path, sizeof(su.sun_path) - 1);
+    snprintf(su.sun_path, sizeof(su.sun_path), "%s", path);
     if (connect(fd, (struct sockaddr *)&su, sizeof(su)) < 0) {
         close(fd);
         return -1;
@@ -266,7 +266,10 @@ static int cmp_double(const void *a, const void *b) {
 static bool query_ctl_stats(const char *ctl_path, char *out, size_t cap) {
     int fd = connect_unix(ctl_path);
     if (fd < 0) return false;
-    (void)write(fd, "stats\n", 6);
+    if (write(fd, "stats\n", 6) != 6) {
+        close(fd);
+        return false;
+    }
     ssize_t n = read(fd, out, cap - 1);
     close(fd);
     if (n <= 0) return false;
@@ -326,13 +329,13 @@ int main(int argc, char **argv) {
     int n_churn = argc >= 6 ? atoi(argv[5]) : 2000;
 
     pid_t self = getpid();
-    char dir[128];
+    char dir[64];
     snprintf(dir, sizeof(dir), "/tmp/orb_stress_%d", (int)self);
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s", dir, dir);
     if (system(cmd) != 0) return 1;
 
-    char ws_backend[160], api_backend[160], mux_uri[160], ctl_host[160], ctl_guest[160];
+    char ws_backend[100], api_backend[100], mux_uri[256], ctl_host[100], ctl_guest[100];
     snprintf(ws_backend, sizeof(ws_backend), "%s/ws_backend.sock", dir);
     snprintf(api_backend, sizeof(api_backend), "%s/api_backend.sock", dir);
     snprintf(ctl_host, sizeof(ctl_host), "%s/ctl_host.sock", dir);
@@ -379,7 +382,7 @@ int main(int argc, char **argv) {
     /* 3. Spawn host orb-sockd (switch to unix:// above loopback TIME_WAIT port ceiling) */
     bool use_unix_ws = (n_persist > 4500);
     bool use_unix_api = (n_churn > 4500);
-    char ws_front_sock[160], api_front_sock[160];
+    char ws_front_sock[100], api_front_sock[100];
     snprintf(ws_front_sock, sizeof(ws_front_sock), "%s/ws_front.sock", dir);
     snprintf(api_front_sock, sizeof(api_front_sock), "%s/api_front.sock", dir);
 
@@ -521,7 +524,7 @@ int main(int argc, char **argv) {
     free(pfds);
     free(all_lat);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
-    (void)system(cmd);
+    if (system(cmd) != 0) { /* ignore cleanup error */ }
 
     bool pass = (open_fail == 0) && (churn_errs == 0) && (ws_ping_fail == 0) &&
                 host_clean && guest_clean && (p99 < 50.0);
