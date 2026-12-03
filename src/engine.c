@@ -122,6 +122,7 @@ typedef enum {
     FD_MUX_TUNNEL,
     FD_MUX_STREAM_LOCAL,
     FD_FDPASS_PENDING,
+    FD_FDPASS_SENT,
     FD_CTL_LISTENER
 } fd_role_t;
 
@@ -1444,18 +1445,42 @@ static void clear_nonblock(int fd) {
     }
 }
 
+static void fdpass_close_sent(proxy_ctx_t *ctx, fdpass_conn_t *fp) {
+    fd_unregister(ctx, fp->cfd);
+    close(fp->ufd);
+    close(fp->cfd);
+    free(fp);
+}
+
+static void fdpass_send_and_hold(proxy_ctx_t *ctx, int cfd, int ufd, int route_idx, fdpass_conn_t *fp) {
+    clear_nonblock(ufd);
+    if (send_fd_scm_rights(cfd, ufd) == 0) {
+        ctx->stats.fdpass_handoffs++;
+        /* Keep ufd alive until client receives SCM_RIGHTS and closes cfd (avoids macOS XNU close race) */
+        if (!fp) fp = calloc(1, sizeof(*fp));
+        if (fp) {
+            fp->cfd = cfd;
+            fp->ufd = ufd;
+            fp->route_idx = route_idx;
+            fd_register(ctx, cfd, FD_FDPASS_SENT, fp, route_idx);
+            (void)poller_set(ctx->poller, cfd, ORB_POLL_READ);
+            return;
+        }
+    }
+    close(ufd);
+    close(cfd);
+    free(fp);
+}
+
 static void fdpass_finish(proxy_ctx_t *ctx, fdpass_conn_t *fp) {
     int err = 0;
     socklen_t elen = sizeof(err);
-    if (getsockopt(fp->ufd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-        clear_nonblock(fp->ufd);
-        if (send_fd_scm_rights(fp->cfd, fp->ufd) == 0) {
-            ctx->stats.fdpass_handoffs++;
-        }
-    } else {
-        ctx->stats.connect_errors++;
-    }
     fd_unregister(ctx, fp->ufd);
+    if (getsockopt(fp->ufd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+        fdpass_send_and_hold(ctx, fp->cfd, fp->ufd, fp->route_idx, fp);
+        return;
+    }
+    ctx->stats.connect_errors++;
     close(fp->ufd);
     close(fp->cfd);
     free(fp);
@@ -1489,12 +1514,7 @@ static void route_handle_accept(proxy_ctx_t *ctx, int route_idx) {
                 continue;
             }
             if (!in_prog) {
-                clear_nonblock(ufd);
-                if (send_fd_scm_rights(cfd, ufd) == 0) {
-                    ctx->stats.fdpass_handoffs++;
-                }
-                close(ufd);
-                close(cfd);
+                fdpass_send_and_hold(ctx, cfd, ufd, route_idx, NULL);
             } else {
                 fdpass_conn_t *fp = calloc(1, sizeof(*fp));
                 if (!fp) {
@@ -2012,6 +2032,9 @@ int proxy_run(proxy_ctx_t *ctx) {
                 break;
             case FD_FDPASS_PENDING:
                 fdpass_finish(ctx, (fdpass_conn_t *)slot.ptr);
+                break;
+            case FD_FDPASS_SENT:
+                fdpass_close_sent(ctx, (fdpass_conn_t *)slot.ptr);
                 break;
             case FD_CTL_LISTENER:
                 ctl_handle_accept(ctx);
