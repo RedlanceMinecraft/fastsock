@@ -1,4 +1,4 @@
-CC      ?= clang
+CC      ?= cc
 CFLAGS  ?= -std=c11 -O3 -Wall -Wextra -Werror -flto -D_DARWIN_C_SOURCE
 LDFLAGS ?= -flto
 
@@ -15,10 +15,12 @@ endif
 TARGET  := orb-sockd
 ifeq ($(UNAME_S),Linux)
     FASTSOCK_LIB := liborb_fastsock.so
-    FASTSOCK_FLAGS := -shared -fPIC -std=c11 -O3 -Wall -Wextra -Werror -D_GNU_SOURCE -ldl -pthread
+    FASTSOCK_FLAGS := -shared -fPIC -std=c11 -O3 -Wall -Wextra -Werror -D_GNU_SOURCE
+    FASTSOCK_LIBS := -ldl -pthread
 else
     FASTSOCK_LIB := liborb_fastsock.dylib
-    FASTSOCK_FLAGS := -dynamiclib -fPIC -std=c11 -O3 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE -pthread
+    FASTSOCK_FLAGS := -dynamiclib -fPIC -std=c11 -O3 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE
+    FASTSOCK_LIBS := -pthread
 endif
 
 .PHONY: all clean test bench bench-fastsock docker-image
@@ -30,7 +32,7 @@ $(TARGET): $(SRCS) src/common.h src/mux.h src/poller.h src/shm_ring.h
 	@ls -lh $(TARGET)
 
 $(FASTSOCK_LIB): src/fastsock.c src/shm_ring.c src/shm_ring.h
-	$(CC) $(FASTSOCK_FLAGS) -Isrc src/fastsock.c src/shm_ring.c -o $(FASTSOCK_LIB)
+	$(CC) $(FASTSOCK_FLAGS) -Isrc src/fastsock.c src/shm_ring.c -o $(FASTSOCK_LIB) $(FASTSOCK_LIBS)
 	@ls -lh $(FASTSOCK_LIB)
 
 test: $(TARGET)
