@@ -12,7 +12,7 @@
 #include <linux/vm_sockets.h>
 #endif
 
-#define ORB_MAX_ROUTES        256
+#define ORB_MAX_ROUTES        1024
 #define ORB_MAX_EXPORTS       256
 #define ORB_MAX_URI           256
 #define ORB_MAX_SVC_NAME      64
@@ -34,6 +34,7 @@ typedef enum {
     EP_NONE = 0,
     EP_UNIX,
     EP_TCP,
+    EP_UDP,
     EP_VSOCK,
     EP_MUX,      /* mux://<service_name> */
     EP_FDPASS,   /* fdpass:///path/to/broker.sock (SCM_RIGHTS zero-hop handoff) */
@@ -45,6 +46,7 @@ typedef struct {
     char raw[ORB_MAX_URI];
     char host_or_path[ORB_MAX_URI];
     uint16_t port;
+    bool wildcard_port;
     uint32_t vsock_cid;
     uint32_t vsock_port;
     mode_t unix_mode;

@@ -16,6 +16,7 @@
 
 #define ORBMUX_VERSION     1u
 #define ORBMUX_HDR_SIZE    12u
+#define MUX_FLAG_UDP       1u /* datagram stream: 1 MUX_FRAME_DATA = 1 UDP datagram */
 
 enum {
     MUX_FRAME_OPEN   = 1, /* payload: UTF-8 service name (<= 63 bytes) */

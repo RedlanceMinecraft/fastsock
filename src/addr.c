@@ -118,10 +118,11 @@ int parse_endpoint(const char *uri, endpoint_t *out) {
         return 0;
     }
 
-    if (strncmp(uri, "tcp://", 6) == 0) {
+    if (strncmp(uri, "tcp://", 6) == 0 || strncmp(uri, "udp://", 6) == 0) {
+        bool is_udp = (uri[0] == 'u');
         const char *p = uri + 6;
         const char *colon = NULL;
-        out->kind = EP_TCP;
+        out->kind = is_udp ? EP_UDP : EP_TCP;
 
         if (*p == '[') {
             const char *rb = strchr(p, ']');
@@ -138,6 +139,12 @@ int parse_endpoint(const char *uri, endpoint_t *out) {
             if (hlen == 0 || hlen >= sizeof(out->host_or_path)) return -1;
             memcpy(out->host_or_path, p, hlen);
             out->host_or_path[hlen] = '\0';
+        }
+
+        if (strcmp(colon + 1, "*") == 0) {
+            out->port = 0;
+            out->wildcard_port = true;
+            return 0;
         }
 
         char *end = NULL;
@@ -240,13 +247,14 @@ int create_listener(const endpoint_t *ep) {
         return fd;
     }
 
-    if (ep->kind == EP_TCP) {
+    if (ep->kind == EP_TCP || ep->kind == EP_UDP) {
+        if (ep->wildcard_port || ep->port == 0) return -1;
         char port_str[16];
         snprintf(port_str, sizeof(port_str), "%u", ep->port);
         struct addrinfo hints, *res = NULL, *it = NULL;
         memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_socktype = (ep->kind == EP_UDP) ? SOCK_DGRAM : SOCK_STREAM;
         hints.ai_flags = AI_PASSIVE;
 
         const char *host = (strcmp(ep->host_or_path, "*") == 0) ? NULL : ep->host_or_path;
@@ -270,9 +278,17 @@ int create_listener(const endpoint_t *ep) {
                 fd = -1;
                 continue;
             }
-            if (bind(fd, it->ai_addr, it->ai_addrlen) == 0 &&
-                listen(fd, ORB_LISTEN_BACKLOG) == 0) {
-                break;
+            if (ep->kind == EP_UDP) {
+                set_max_sockbuf(fd, SO_SNDBUF);
+                set_max_sockbuf(fd, SO_RCVBUF);
+                if (bind(fd, it->ai_addr, it->ai_addrlen) == 0) {
+                    break;
+                }
+            } else {
+                if (bind(fd, it->ai_addr, it->ai_addrlen) == 0 &&
+                    listen(fd, ORB_LISTEN_BACKLOG) == 0) {
+                    break;
+                }
             }
             close(fd);
             fd = -1;
@@ -338,13 +354,14 @@ int start_connect(const endpoint_t *ep, bool *in_progress) {
         return fd;
     }
 
-    if (ep->kind == EP_TCP) {
+    if (ep->kind == EP_TCP || ep->kind == EP_UDP) {
+        if (ep->wildcard_port || ep->port == 0) return -1;
         char port_str[16];
         snprintf(port_str, sizeof(port_str), "%u", ep->port);
         struct addrinfo hints, *res = NULL, *it = NULL;
         memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_socktype = (ep->kind == EP_UDP) ? SOCK_DGRAM : SOCK_STREAM;
 
         int rc = getaddrinfo(ep->host_or_path, port_str, &hints, &res);
         if (rc != 0) {
@@ -360,10 +377,15 @@ int start_connect(const endpoint_t *ep, bool *in_progress) {
                 fd = -1;
                 continue;
             }
-            tune_stream_socket(fd, EP_TCP);
+            if (ep->kind == EP_UDP) {
+                set_max_sockbuf(fd, SO_SNDBUF);
+                set_max_sockbuf(fd, SO_RCVBUF);
+            } else {
+                tune_stream_socket(fd, EP_TCP);
+            }
             int c = connect(fd, it->ai_addr, it->ai_addrlen);
             if (c == 0) break;
-            if (errno == EINPROGRESS) {
+            if (ep->kind == EP_TCP && errno == EINPROGRESS) {
                 *in_progress = true;
                 break;
             }

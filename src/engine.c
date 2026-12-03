@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -150,6 +151,7 @@ static ssize_t write_nosig(int fd, const void *buf, size_t len) {
 typedef enum {
     FD_NONE = 0,
     FD_ROUTE_LISTENER,
+    FD_UDP_LISTENER,
     FD_DIRECT_CLIENT,
     FD_DIRECT_UPSTREAM,
     FD_MUX_LISTENER,
@@ -196,14 +198,22 @@ typedef struct mux_stream {
     bool local_eof;
     bool remote_eof;
     bool local_shut_wr;
+    bool is_udp;
+    bool udp_host_side;
+    struct sockaddr_storage udp_peer;
+    socklen_t udp_peer_len;
+    uint64_t udp_last_ms;
     uint32_t send_win;
     uint32_t recv_unacked;
     ring_buf_t *tx_local;
     struct mux_stream *hash_next;
+    struct mux_stream *udp_hash_next;
     struct mux_stream *list_prev, *list_next;
 } mux_stream_t;
 
 #define MUX_HASH_BUCKETS 65536
+#define UDP_HASH_BUCKETS 4096
+#define UDP_IDLE_TIMEOUT_MS 60000ULL
 
 typedef struct {
     bool enabled;
@@ -236,8 +246,10 @@ typedef struct {
 #endif
 
     mux_stream_t *buckets[MUX_HASH_BUCKETS];
+    mux_stream_t *udp_buckets[UDP_HASH_BUCKETS];
     mux_stream_t *stream_head;
     size_t stream_count;
+    uint64_t last_udp_gc_ms;
 } mux_state_t;
 
 typedef struct {
@@ -390,27 +402,29 @@ static void mux_pause_or_resume_all_streams(proxy_ctx_t *ctx) {
     }
 }
 
-static int mux_send_frame(proxy_ctx_t *ctx, uint8_t type, uint32_t stream_id,
-                          const void *payload, uint32_t payload_len, uint32_t hdr_len_field) {
+static int mux_send_frame_ex(proxy_ctx_t *ctx, uint8_t type, uint16_t flags, uint32_t stream_id,
+                             const void *payload, uint32_t payload_len, uint32_t hdr_len_field) {
     if (!mux_tunnel_ready(ctx)) return -1;
     mux_hdr_t hdr;
     hdr.version = ORBMUX_VERSION;
     hdr.type = type;
-    hdr.flags = 0;
+    hdr.flags = flags;
     hdr.stream_id = stream_id;
     hdr.length = hdr_len_field;
 
     size_t total = ORBMUX_HDR_SIZE + payload_len;
+    bool udp_best_effort = ((flags & MUX_FLAG_UDP) != 0 && type == MUX_FRAME_DATA);
 
     /* SHM / DAX fast-path: direct lock-free write into peer shared memory! */
     if (ctx->mux.use_shm) {
         size_t avail = shm_total_tx_avail(&ctx->mux.shm);
-        for (int spin = 0; avail < total && spin < 400; spin++) {
+        for (int spin = 0; avail < total && spin < (udp_best_effort ? 64 : 400); spin++) {
             shm_maybe_ring_doorbell(ctx);
             orb_cpu_relax();
             avail = shm_total_tx_avail(&ctx->mux.shm);
         }
         if (avail < total) {
+            if (udp_best_effort) return -1; /* best-effort UDP drop under saturation */
             log_err("shm ring full for control frame, resetting tunnel");
             mux_close_tunnel(ctx);
             return -1;
@@ -483,6 +497,85 @@ static int mux_send_frame(proxy_ctx_t *ctx, uint8_t type, uint32_t stream_id,
     return 0;
 }
 
+static int mux_send_frame(proxy_ctx_t *ctx, uint8_t type, uint32_t stream_id,
+                          const void *payload, uint32_t payload_len, uint32_t hdr_len_field) {
+    return mux_send_frame_ex(ctx, type, 0, stream_id, payload, payload_len, hdr_len_field);
+}
+
+static uint32_t udp_peer_hash(int route_idx, const struct sockaddr_storage *ss) {
+    uint32_t h = (uint32_t)route_idx * 2654435761u;
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        h ^= s4->sin_addr.s_addr;
+        h ^= ((uint32_t)s4->sin_port << 16) | (uint32_t)s4->sin_port;
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        uint32_t w[4];
+        memcpy(w, &s6->sin6_addr, sizeof(w));
+        h ^= w[0] ^ w[1] ^ w[2] ^ w[3] ^ ((uint32_t)s6->sin6_port << 16);
+    }
+    h ^= h >> 16;
+    return h % UDP_HASH_BUCKETS;
+}
+
+static bool udp_peer_eq(const struct sockaddr_storage *a, const struct sockaddr_storage *b) {
+    if (a->ss_family != b->ss_family) return false;
+    if (a->ss_family == AF_INET) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)a;
+        const struct sockaddr_in *y = (const struct sockaddr_in *)b;
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *y = (const struct sockaddr_in6 *)b;
+        return x->sin6_port == y->sin6_port &&
+               memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) == 0;
+    }
+    return false;
+}
+
+static mux_stream_t *udp_peer_find(proxy_ctx_t *ctx, int route_idx, const struct sockaddr_storage *ss) {
+    uint32_t b = udp_peer_hash(route_idx, ss);
+    for (mux_stream_t *st = ctx->mux.udp_buckets[b]; st != NULL; st = st->udp_hash_next) {
+        if (st->route_idx == route_idx && udp_peer_eq(&st->udp_peer, ss)) return st;
+    }
+    return NULL;
+}
+
+static void udp_peer_insert(proxy_ctx_t *ctx, mux_stream_t *st) {
+    uint32_t b = udp_peer_hash(st->route_idx, &st->udp_peer);
+    st->udp_hash_next = ctx->mux.udp_buckets[b];
+    ctx->mux.udp_buckets[b] = st;
+}
+
+static void udp_peer_unlink(proxy_ctx_t *ctx, mux_stream_t *st) {
+    if (!st->udp_host_side) return;
+    /* Scan its bucket (or all buckets if route_idx was cleared by dynamic del) */
+    if (st->route_idx >= 0) {
+        uint32_t b = udp_peer_hash(st->route_idx, &st->udp_peer);
+        mux_stream_t **pp = &ctx->mux.udp_buckets[b];
+        while (*pp) {
+            if (*pp == st) {
+                *pp = st->udp_hash_next;
+                st->udp_hash_next = NULL;
+                return;
+            }
+            pp = &(*pp)->udp_hash_next;
+        }
+    }
+    for (uint32_t b = 0; b < UDP_HASH_BUCKETS; b++) {
+        mux_stream_t **pp = &ctx->mux.udp_buckets[b];
+        while (*pp) {
+            if (*pp == st) {
+                *pp = st->udp_hash_next;
+                st->udp_hash_next = NULL;
+                return;
+            }
+            pp = &(*pp)->udp_hash_next;
+        }
+    }
+}
+
 static mux_stream_t *mux_find_stream(proxy_ctx_t *ctx, uint32_t id) {
     mux_stream_t *st = ctx->mux.buckets[id % MUX_HASH_BUCKETS];
     while (st) {
@@ -507,6 +600,7 @@ static void mux_insert_stream(proxy_ctx_t *ctx, mux_stream_t *st) {
 }
 
 static void mux_unlink_stream(proxy_ctx_t *ctx, mux_stream_t *st) {
+    udp_peer_unlink(ctx, st);
     uint32_t b = st->id % MUX_HASH_BUCKETS;
     mux_stream_t **pp = &ctx->mux.buckets[b];
     while (*pp) {
@@ -846,19 +940,29 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
 
                 size_t contig = 0;
                 uint8_t *slot = orb_shm_write_acquire(&ctx->mux.shm, &contig);
-                bool direct_slot = (!ctx->mux.shm.linear_mode || contig > ORBMUX_HDR_SIZE + 256);
+                /* For UDP, never pass a smaller buffer than max datagram (65535) or kernel truncates */
+                bool direct_slot = st->is_udp
+                    ? (contig >= ORBMUX_HDR_SIZE + 65536 && room >= 65535)
+                    : (!ctx->mux.shm.linear_mode || contig > ORBMUX_HDR_SIZE + 256);
                 ssize_t n;
                 if (direct_slot) {
-                    if (room > contig - ORBMUX_HDR_SIZE) room = contig - ORBMUX_HDR_SIZE;
-                    n = read(st->local_fd, slot + ORBMUX_HDR_SIZE, room);
+                    size_t rsz = room;
+                    if (!st->is_udp && rsz > contig - ORBMUX_HDR_SIZE) rsz = contig - ORBMUX_HDR_SIZE;
+                    n = read(st->local_fd, slot + ORBMUX_HDR_SIZE, rsz);
                 } else {
-                    n = read(st->local_fd, ctx->scratch_buf, room);
+                    size_t rsz = st->is_udp ? 65535 : room;
+                    n = read(st->local_fd, ctx->scratch_buf, rsz);
                 }
-                if (n > 0) {
+                if (n > 0 || (st->is_udp && n == 0)) {
+                    if (st->is_udp) st->udp_last_ms = now_ms();
+                    if (!direct_slot && (size_t)n > room) {
+                        /* UDP datagram larger than current SHM room: drop gracefully */
+                        continue;
+                    }
                     mux_hdr_t hdr = {
                         .version = ORBMUX_VERSION,
                         .type = MUX_FRAME_DATA,
-                        .flags = 0,
+                        .flags = st->is_udp ? MUX_FLAG_UDP : 0,
                         .stream_id = st->id,
                         .length = (uint32_t)n
                     };
@@ -867,12 +971,15 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
                     } else {
                         uint64_t pos = ctx->mux.shm.cached_tx_w;
                         shm_write_bytes(&ctx->mux.shm, pos, (const uint8_t *)&hdr, ORBMUX_HDR_SIZE);
-                        shm_write_bytes(&ctx->mux.shm, pos + ORBMUX_HDR_SIZE, ctx->scratch_buf, (size_t)n);
+                        if (n > 0) {
+                            shm_write_bytes(&ctx->mux.shm, pos + ORBMUX_HDR_SIZE, ctx->scratch_buf, (size_t)n);
+                        }
                     }
                     orb_shm_write_commit(&ctx->mux.shm, ORBMUX_HDR_SIZE + (size_t)n);
                     shm_maybe_ring_doorbell(ctx);
 
-                    st->send_win -= (uint32_t)n;
+                    if ((uint32_t)n <= st->send_win) st->send_win -= (uint32_t)n;
+                    else st->send_win = 0;
                     ctx->stats.total_bytes += (uint64_t)n;
                     ctx->stats.mux_bytes += (uint64_t)n;
                     if (st->route_idx >= 0) ctx->routes[st->route_idx].bytes_c2u += (uint64_t)n;
@@ -894,7 +1001,7 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
 
 #if defined(__linux__)
             /* Path 2: Linux TRUE ZERO-COPY mux egress over TCP/vsock via splice(2) */
-            if (ctx->mux.egress_pipe[0] >= 0 && ctx->mux.tx_ring->len == 0 && ctx->mux.splice_rem == 0) {
+            if (!st->is_udp && ctx->mux.egress_pipe[0] >= 0 && ctx->mux.tx_ring->len == 0 && ctx->mux.splice_rem == 0) {
                 ssize_t sp = splice(st->local_fd, NULL, ctx->mux.egress_pipe[1], NULL,
                                     max_chunk, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
                 if (sp > 0) {
@@ -960,12 +1067,13 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
 
             /* Path 3: Zero-memcpy single-write framing into TCP/vsock tunnel */
             uint8_t *frame_buf = ctx->scratch_buf;
-            ssize_t n = read(st->local_fd, frame_buf + ORBMUX_HDR_SIZE, max_chunk);
-            if (n > 0) {
+            ssize_t n = read(st->local_fd, frame_buf + ORBMUX_HDR_SIZE, st->is_udp ? 65535 : max_chunk);
+            if (n > 0 || (st->is_udp && n == 0)) {
+                if (st->is_udp) st->udp_last_ms = now_ms();
                 mux_hdr_t *hdr = (mux_hdr_t *)frame_buf;
                 hdr->version = ORBMUX_VERSION;
                 hdr->type = MUX_FRAME_DATA;
-                hdr->flags = 0;
+                hdr->flags = st->is_udp ? MUX_FLAG_UDP : 0;
                 hdr->stream_id = st->id;
                 hdr->length = (uint32_t)n;
 
@@ -1050,10 +1158,36 @@ static void mux_dispatch_frame(proxy_ctx_t *ctx, const mux_hdr_t *hdr, const uin
         svc[hdr->length] = '\0';
 
         int ex_idx = -1;
+        endpoint_t target_ep;
+        memset(&target_ep, 0, sizeof(target_ep));
+
+        /* 1. Exact export match */
         for (size_t i = 0; i < ctx->export_count; i++) {
             if (strcmp(ctx->exports[i].service, svc) == 0) {
                 ex_idx = (int)i;
+                target_ep = ctx->exports[i].target_ep;
                 break;
+            }
+        }
+        /* 2. Dynamic wildcard export match: e.g. export:tcp:* -> tcp://127.0.0.1:* matched by svc="tcp:25566" */
+        if (ex_idx < 0) {
+            for (size_t i = 0; i < ctx->export_count; i++) {
+                const char *esvc = ctx->exports[i].service;
+                size_t elen = strlen(esvc);
+                if (elen >= 2 && esvc[elen - 1] == '*' && ctx->exports[i].target_ep.wildcard_port) {
+                    size_t plen = elen - 1;
+                    if (strncmp(svc, esvc, plen) == 0) {
+                        char *end = NULL;
+                        unsigned long port = strtoul(svc + plen, &end, 10);
+                        if (end && *end == '\0' && port > 0 && port <= 65535) {
+                            ex_idx = (int)i;
+                            target_ep = ctx->exports[i].target_ep;
+                            target_ep.port = (uint16_t)port;
+                            target_ep.wildcard_port = false;
+                            break;
+                        }
+                    }
+                }
             }
         }
         if (ex_idx < 0) {
@@ -1062,7 +1196,7 @@ static void mux_dispatch_frame(proxy_ctx_t *ctx, const mux_hdr_t *hdr, const uin
         }
 
         bool in_prog = false;
-        int lfd = start_connect(&ctx->exports[ex_idx].target_ep, &in_prog);
+        int lfd = start_connect(&target_ep, &in_prog);
         if (lfd < 0) {
             ctx->stats.connect_errors++;
             (void)mux_send_frame(ctx, MUX_FRAME_RST, hdr->stream_id, NULL, 0, 0);
@@ -1080,6 +1214,8 @@ static void mux_dispatch_frame(proxy_ctx_t *ctx, const mux_hdr_t *hdr, const uin
         st->route_idx = -1;
         st->export_idx = ex_idx;
         st->local_connecting = in_prog;
+        st->is_udp = (target_ep.kind == EP_UDP) || ((hdr->flags & MUX_FLAG_UDP) != 0);
+        if (st->is_udp) st->udp_last_ms = now_ms();
         st->send_win = ORB_MUX_INIT_WIN;
         ctx->exports[ex_idx].total_streams++;
         ctx->exports[ex_idx].active_streams++;
@@ -1092,7 +1228,35 @@ static void mux_dispatch_frame(proxy_ctx_t *ctx, const mux_hdr_t *hdr, const uin
 
     case MUX_FRAME_DATA: {
         mux_stream_t *st = mux_find_stream(ctx, hdr->stream_id);
-        if (!st || hdr->length == 0) return;
+        if (!st) return;
+
+        /* UDP datagram path: 1 frame = 1 datagram, zero coalescing */
+        if (st->is_udp) {
+            st->udp_last_ms = now_ms();
+            if (st->udp_host_side) {
+                if (st->route_idx >= 0 && (size_t)st->route_idx < ctx->route_count &&
+                    ctx->routes[st->route_idx].listen_fd >= 0) {
+                    ssize_t w = sendto(ctx->routes[st->route_idx].listen_fd,
+                                       payload, hdr->length, 0,
+                                       (const struct sockaddr *)&st->udp_peer, st->udp_peer_len);
+                    if (w > 0) {
+                        ctx->stats.total_bytes += (uint64_t)w;
+                        ctx->stats.mux_bytes += (uint64_t)w;
+                        ctx->routes[st->route_idx].bytes_u2c += (uint64_t)w;
+                    }
+                }
+            } else if (st->local_fd >= 0) {
+                ssize_t w = write_nosig(st->local_fd, payload, hdr->length);
+                if (w > 0) {
+                    ctx->stats.total_bytes += (uint64_t)w;
+                    ctx->stats.mux_bytes += (uint64_t)w;
+                }
+            }
+            mux_maybe_grant_window(ctx, st, hdr->length ? hdr->length : 1);
+            return;
+        }
+
+        if (hdr->length == 0) return;
 
         /* Zero-memcpy direct write from SHM / rx_buf into local_fd */
         size_t off = 0;
@@ -1727,6 +1891,165 @@ static void route_handle_accept(proxy_ctx_t *ctx, int route_idx) {
     }
 }
 
+static void route_handle_udp_read(proxy_ctx_t *ctx, int route_idx) {
+    if (route_idx < 0 || (size_t)route_idx >= ctx->route_count) return;
+    route_t *r = &ctx->routes[route_idx];
+    if (r->listen_fd < 0 || r->target_ep.kind != EP_MUX) return;
+
+    uint64_t tnow = now_ms();
+    for (int iter = 0; iter < 64; iter++) {
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        ssize_t n = recvfrom(r->listen_fd, ctx->scratch_buf, 65535, 0,
+                             (struct sockaddr *)&peer, &peer_len);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!mux_tunnel_ready(ctx)) {
+            ctx->stats.connect_errors++;
+            continue;
+        }
+        mux_stream_t *st = udp_peer_find(ctx, route_idx, &peer);
+        if (!st) {
+            st = calloc(1, sizeof(*st));
+            if (!st) continue;
+            st->id = ctx->mux.next_stream_id;
+            ctx->mux.next_stream_id += 2;
+            st->local_fd = -1;
+            st->route_idx = route_idx;
+            st->export_idx = -1;
+            st->is_udp = true;
+            st->udp_host_side = true;
+            st->udp_peer = peer;
+            st->udp_peer_len = peer_len;
+            st->udp_last_ms = tnow;
+            st->send_win = ORB_MUX_INIT_WIN;
+
+            const char *svc = r->target_ep.host_or_path;
+            uint32_t slen = (uint32_t)strlen(svc);
+            if (mux_send_frame_ex(ctx, MUX_FRAME_OPEN, MUX_FLAG_UDP, st->id, svc, slen, slen) < 0) {
+                free(st);
+                continue;
+            }
+            r->total_conns++;
+            r->active_conns++;
+            mux_insert_stream(ctx, st);
+            udp_peer_insert(ctx, st);
+        } else {
+            st->udp_last_ms = tnow;
+        }
+
+        if (st->send_win < (uint32_t)n) {
+            /* Best-effort UDP drop when peer window is saturated */
+            continue;
+        }
+        if (mux_send_frame_ex(ctx, MUX_FRAME_DATA, MUX_FLAG_UDP, st->id,
+                              ctx->scratch_buf, (uint32_t)n, (uint32_t)n) == 0) {
+            uint32_t consumed = (n > 0) ? (uint32_t)n : 1;
+            if (consumed <= st->send_win) st->send_win -= consumed;
+            else st->send_win = 0;
+            ctx->stats.total_bytes += (uint64_t)n;
+            ctx->stats.mux_bytes += (uint64_t)n;
+            r->bytes_c2u += (uint64_t)n;
+        }
+    }
+}
+
+static void udp_gc_idle_streams(proxy_ctx_t *ctx, uint64_t tnow) {
+    if (tnow - ctx->mux.last_udp_gc_ms < 10000ULL) return;
+    ctx->mux.last_udp_gc_ms = tnow;
+    mux_stream_t *st = ctx->mux.stream_head;
+    while (st) {
+        mux_stream_t *nxt = st->list_next;
+        if (st->is_udp && tnow - st->udp_last_ms > UDP_IDLE_TIMEOUT_MS) {
+            mux_destroy_stream(ctx, st, true);
+        }
+        st = nxt;
+    }
+}
+
+static int proxy_add_route_dynamic(proxy_ctx_t *ctx, const char *spec, char *err, size_t err_sz) {
+    proxy_config_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (parse_spec_line(spec, &tmp) < 0 || tmp.route_count != 1) {
+        snprintf(err, err_sz, "err invalid route spec\n");
+        return -1;
+    }
+    route_t *nr = &tmp.routes[0];
+    /* Idempotent check */
+    for (size_t i = 0; i < ctx->route_count; i++) {
+        if (ctx->routes[i].listen_fd >= 0 &&
+            strcmp(ctx->routes[i].listen_ep.raw, nr->listen_ep.raw) == 0) {
+            snprintf(err, err_sz, "ok exists\n");
+            return 0;
+        }
+    }
+    /* Find reusable slot or append */
+    int slot = -1;
+    for (size_t i = 0; i < ctx->route_count; i++) {
+        if (ctx->routes[i].listen_fd < 0) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        if (ctx->route_count >= ORB_MAX_ROUTES) {
+            snprintf(err, err_sz, "err max routes reached\n");
+            return -1;
+        }
+        slot = (int)ctx->route_count;
+    }
+
+    int lfd = create_listener(&nr->listen_ep);
+    if (lfd < 0) {
+        snprintf(err, err_sz, "err bind failed (%s)\n", strerror(errno));
+        return -1;
+    }
+    nr->listen_fd = lfd;
+    ctx->routes[slot] = *nr;
+    if ((size_t)slot == ctx->route_count) ctx->route_count++;
+
+    fd_role_t role = (nr->listen_ep.kind == EP_UDP) ? FD_UDP_LISTENER : FD_ROUTE_LISTENER;
+    fd_register(ctx, lfd, role, NULL, slot);
+    (void)poller_set(ctx->poller, lfd, ORB_POLL_READ);
+    log_info("route[dyn-%d]: %s -> %s", slot, nr->listen_ep.raw, nr->target_ep.raw);
+    snprintf(err, err_sz, "ok\n");
+    return 0;
+}
+
+static int proxy_del_route_dynamic(proxy_ctx_t *ctx, const char *listen_uri, char *err, size_t err_sz) {
+    for (size_t i = 0; i < ctx->route_count; i++) {
+        if (ctx->routes[i].listen_fd >= 0 &&
+            strcmp(ctx->routes[i].listen_ep.raw, listen_uri) == 0) {
+            /* Detach any active streams referencing this slot so closing/reusing slot is safe */
+            mux_stream_t *st = ctx->mux.stream_head;
+            while (st) {
+                mux_stream_t *nxt = st->list_next;
+                if (st->route_idx == (int)i) {
+                    if (st->udp_host_side) {
+                        mux_destroy_stream(ctx, st, true);
+                    } else {
+                        st->route_idx = -1;
+                    }
+                }
+                st = nxt;
+            }
+            fd_unregister(ctx, ctx->routes[i].listen_fd);
+            close(ctx->routes[i].listen_fd);
+            cleanup_listener_ep(&ctx->routes[i].listen_ep);
+            log_info("route[dyn-%zu]: removed %s", i, ctx->routes[i].listen_ep.raw);
+            memset(&ctx->routes[i], 0, sizeof(ctx->routes[i]));
+            ctx->routes[i].listen_fd = -1;
+            snprintf(err, err_sz, "ok\n");
+            return 0;
+        }
+    }
+    snprintf(err, err_sz, "ok not_found\n");
+    return 0;
+}
+
 /* ---------- Control & Metrics Unix Socket ---------- */
 
 int proxy_format_stats(const proxy_ctx_t *ctx, char *buf, size_t cap) {
@@ -1789,16 +2112,26 @@ static void ctl_handle_accept(proxy_ctx_t *ctx) {
         if (fl >= 0 && (fl & O_NONBLOCK)) {
             (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
         }
-        char req[128] = {0};
+        char req[512] = {0};
         struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ssize_t n = read(fd, req, sizeof(req) - 1);
+        while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r' || req[n - 1] == ' ')) {
+            req[--n] = '\0';
+        }
         char resp[4096];
         int rlen = 0;
         if (n > 0 && strncmp(req, "ping", 4) == 0) {
             rlen = snprintf(resp, sizeof(resp), "pong\n");
+        } else if (n > 4 && strncmp(req, "add ", 4) == 0) {
+            (void)proxy_add_route_dynamic(ctx, req + 4, resp, sizeof(resp));
+            rlen = (int)strlen(resp);
+        } else if (n > 4 && strncmp(req, "del ", 4) == 0) {
+            (void)proxy_del_route_dynamic(ctx, req + 4, resp, sizeof(resp));
+            rlen = (int)strlen(resp);
         } else if (n > 0 && strncmp(req, "routes", 6) == 0) {
             for (size_t i = 0; i < ctx->route_count && (size_t)rlen < sizeof(resp) - 256; i++) {
+                if (ctx->routes[i].listen_fd < 0) continue;
                 rlen += snprintf(resp + rlen, sizeof(resp) - (size_t)rlen,
                                  "%s: %s -> %s (conns=%llu active=%llu)\n",
                                  ctx->routes[i].name,
@@ -2164,7 +2497,8 @@ int proxy_apply_config(proxy_ctx_t *ctx, const proxy_config_t *cfg) {
     ctx->route_count = cfg->route_count;
     for (size_t i = 0; i < ctx->route_count; i++) {
         ctx->routes[i] = new_routes[i];
-        fd_register(ctx, ctx->routes[i].listen_fd, FD_ROUTE_LISTENER, NULL, (int)i);
+        fd_role_t role = (ctx->routes[i].listen_ep.kind == EP_UDP) ? FD_UDP_LISTENER : FD_ROUTE_LISTENER;
+        fd_register(ctx, ctx->routes[i].listen_fd, role, NULL, (int)i);
         (void)poller_set(ctx->poller, ctx->routes[i].listen_fd, ORB_POLL_READ);
         log_info("route[%s]: %s -> %s",
                  ctx->routes[i].name,
@@ -2284,6 +2618,9 @@ int proxy_run(proxy_ctx_t *ctx) {
             case FD_ROUTE_LISTENER:
                 route_handle_accept(ctx, slot.idx);
                 break;
+            case FD_UDP_LISTENER:
+                route_handle_udp_read(ctx, slot.idx);
+                break;
             case FD_DIRECT_CLIENT:
                 direct_handle_io(ctx, (direct_conn_t *)slot.ptr, true, ev);
                 break;
@@ -2316,6 +2653,9 @@ int proxy_run(proxy_ctx_t *ctx) {
 
         if (ctx->mux.use_shm && ctx->mux.shm_ready) {
             (void)mux_shm_drain_rx(ctx);
+        }
+        if (ctx->mux.stream_count > 0) {
+            udp_gc_idle_streams(ctx, now_ms());
         }
     }
     return 0;
