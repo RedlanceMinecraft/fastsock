@@ -1437,10 +1437,18 @@ static void direct_handle_io(proxy_ctx_t *ctx, direct_conn_t *c, bool is_client,
 
 /* ---------- Zero-Hop SCM_RIGHTS FD-Handoff ---------- */
 
+static void clear_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) {
+        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
+}
+
 static void fdpass_finish(proxy_ctx_t *ctx, fdpass_conn_t *fp) {
     int err = 0;
     socklen_t elen = sizeof(err);
     if (getsockopt(fp->ufd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+        clear_nonblock(fp->ufd);
         if (send_fd_scm_rights(fp->cfd, fp->ufd) == 0) {
             ctx->stats.fdpass_handoffs++;
         }
@@ -1481,6 +1489,7 @@ static void route_handle_accept(proxy_ctx_t *ctx, int route_idx) {
                 continue;
             }
             if (!in_prog) {
+                clear_nonblock(ufd);
                 if (send_fd_scm_rights(cfd, ufd) == 0) {
                     ctx->stats.fdpass_handoffs++;
                 }

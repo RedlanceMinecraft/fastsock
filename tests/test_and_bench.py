@@ -88,6 +88,7 @@ def start_unix_echo_server(path: str, mode: str = "echo"):
                 continue
             except OSError:
                 break
+            c.setblocking(True)
             threading.Thread(target=handle, args=(c,), daemon=True).start()
         srv.close()
 
