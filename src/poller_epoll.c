@@ -58,7 +58,7 @@ void poller_destroy(poller_t *p) {
 int poller_set(poller_t *p, int fd, uint32_t mask) {
     if (ensure_mask_cap(p, fd) < 0) return -1;
     uint8_t old = p->masks[fd];
-    uint8_t want = (uint8_t)(mask & (POLL_READ | POLL_WRITE));
+    uint8_t want = (uint8_t)(mask & (ORB_POLL_READ | ORB_POLL_WRITE));
     if (old == want) return 0; /* 0-syscall fast path */
 
     if (want == 0) {
@@ -70,8 +70,8 @@ int poller_set(poller_t *p, int fd, uint32_t mask) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.data.fd = fd;
-    if (want & POLL_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
-    if (want & POLL_WRITE) ev.events |= EPOLLOUT;
+    if (want & ORB_POLL_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
+    if (want & ORB_POLL_WRITE) ev.events |= EPOLLOUT;
 
     int op = (old == 0) ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
     if (epoll_ctl(p->epfd, op, fd, &ev) < 0) {
@@ -108,11 +108,11 @@ int poller_wait(poller_t *p, poll_event_t *events, int max_events, int timeout_m
     }
     for (int i = 0; i < n; i++) {
         uint32_t e = p->evbuf[i].events;
-        uint32_t out = POLL_NONE;
-        if (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) out |= POLL_READ;
-        if (e & EPOLLOUT) out |= POLL_WRITE;
-        if (e & (EPOLLRDHUP | EPOLLHUP)) out |= POLL_EOF;
-        if (e & EPOLLERR) out |= POLL_ERR;
+        uint32_t out = ORB_POLL_NONE;
+        if (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) out |= ORB_POLL_READ;
+        if (e & EPOLLOUT) out |= ORB_POLL_WRITE;
+        if (e & (EPOLLRDHUP | EPOLLHUP)) out |= ORB_POLL_EOF;
+        if (e & EPOLLERR) out |= ORB_POLL_ERR;
         events[i].fd = p->evbuf[i].data.fd;
         events[i].events = out;
     }

@@ -3,11 +3,11 @@
 
 #include <stdint.h>
 
-#define POLL_NONE   0u
-#define POLL_READ   (1u << 0)
-#define POLL_WRITE  (1u << 1)
-#define POLL_ERR    (1u << 2)
-#define POLL_EOF    (1u << 3)
+#define ORB_POLL_NONE   0u
+#define ORB_POLL_READ   (1u << 0)
+#define ORB_POLL_WRITE  (1u << 1)
+#define ORB_POLL_ERR    (1u << 2)
+#define ORB_POLL_EOF    (1u << 3)
 
 typedef struct {
     int fd;

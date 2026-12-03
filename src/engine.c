@@ -470,17 +470,17 @@ static void mux_destroy_stream(proxy_ctx_t *ctx, mux_stream_t *st, bool send_rst
 
 static void mux_update_stream_poll(proxy_ctx_t *ctx, mux_stream_t *st) {
     if (st->local_fd < 0) return;
-    uint32_t mask = POLL_NONE;
+    uint32_t mask = ORB_POLL_NONE;
     if (st->local_connecting) {
-        mask = POLL_WRITE;
+        mask = ORB_POLL_WRITE;
     } else {
         bool congested = mux_tx_congested(ctx);
         if (congested && ctx->mux.use_shm) ctx->mux.shm_tx_paused = true;
         if (!st->local_eof && st->send_win > 0 && mux_tunnel_ready(ctx) && !congested) {
-            mask |= POLL_READ;
+            mask |= ORB_POLL_READ;
         }
         if (st->tx_local && st->tx_local->len > 0) {
-            mask |= POLL_WRITE;
+            mask |= ORB_POLL_WRITE;
         }
     }
     (void)poller_set(ctx->poller, st->local_fd, mask);
@@ -510,16 +510,16 @@ static void mux_maybe_grant_window(proxy_ctx_t *ctx, mux_stream_t *st, uint32_t 
 static void mux_update_tunnel_poll(proxy_ctx_t *ctx) {
     if (ctx->mux.tunnel_fd < 0) return;
     if (ctx->mux.connecting) {
-        (void)poller_set(ctx->poller, ctx->mux.tunnel_fd, POLL_WRITE);
+        (void)poller_set(ctx->poller, ctx->mux.tunnel_fd, ORB_POLL_WRITE);
         return;
     }
-    uint32_t mask = POLL_READ;
+    uint32_t mask = ORB_POLL_READ;
     if (!ctx->mux.use_shm) {
         bool want_w = (ctx->mux.tx_ring && ctx->mux.tx_ring->len > 0);
 #if defined(__linux__)
         if (ctx->mux.splice_rem > 0) want_w = true;
 #endif
-        if (want_w) mask |= POLL_WRITE;
+        if (want_w) mask |= ORB_POLL_WRITE;
     }
     (void)poller_set(ctx->poller, ctx->mux.tunnel_fd, mask);
 }
@@ -697,7 +697,7 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
         mux_update_stream_poll(ctx, st);
     }
 
-    if ((ev & POLL_WRITE) && st->tx_local && st->tx_local->len > 0) {
+    if ((ev & ORB_POLL_WRITE) && st->tx_local && st->tx_local->len > 0) {
         ssize_t w = ring_flush_fd(st->tx_local, st->local_fd);
         if (w > 0) {
             ctx->stats.total_bytes += (uint64_t)w;
@@ -715,7 +715,7 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
         if (!mux_find_stream(ctx, st->id)) return;
     }
 
-    if ((ev & (POLL_READ | POLL_EOF)) && !st->local_eof && mux_tunnel_ready(ctx)) {
+    if ((ev & (ORB_POLL_READ | ORB_POLL_EOF)) && !st->local_eof && mux_tunnel_ready(ctx)) {
         for (int iter = 0; iter < 16; iter++) {
             if (st->send_win == 0) break;
             uint32_t max_chunk = st->send_win < ORB_MUX_MAX_FRAME ? st->send_win : ORB_MUX_MAX_FRAME;
@@ -891,7 +891,7 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
         }
     }
 
-    if (ev & POLL_ERR) {
+    if (ev & ORB_POLL_ERR) {
         mux_destroy_stream(ctx, st, true);
         return;
     }
@@ -1067,7 +1067,7 @@ static void mux_handle_tunnel_io(proxy_ctx_t *ctx, uint32_t ev) {
     /* SHM mode: first readable event delivers SHM FD via SCM_RIGHTS; subsequent events are wakeups */
     if (ctx->mux.use_shm) {
         if (!ctx->mux.shm_ready) {
-            if (ev & (POLL_READ | POLL_EOF)) {
+            if (ev & (ORB_POLL_READ | ORB_POLL_EOF)) {
                 int shm_fd = recv_fd_scm_rights(ctx->mux.tunnel_fd);
                 if (shm_fd < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -1088,7 +1088,7 @@ static void mux_handle_tunnel_io(proxy_ctx_t *ctx, uint32_t ev) {
             }
             return;
         }
-        if (ev & (POLL_READ | POLL_EOF)) {
+        if (ev & (ORB_POLL_READ | ORB_POLL_EOF)) {
             uint8_t discard[64];
             ssize_t r = read(ctx->mux.tunnel_fd, discard, sizeof(discard));
             if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -1098,13 +1098,13 @@ static void mux_handle_tunnel_io(proxy_ctx_t *ctx, uint32_t ev) {
             }
             mux_shm_drain_rx(ctx);
         }
-        if ((ev & POLL_ERR) && ctx->mux.tunnel_fd >= 0) {
+        if ((ev & ORB_POLL_ERR) && ctx->mux.tunnel_fd >= 0) {
             mux_close_tunnel(ctx);
         }
         return;
     }
 
-    if (ev & POLL_WRITE) {
+    if (ev & ORB_POLL_WRITE) {
         bool was_congested = mux_tx_congested(ctx);
         if (ctx->mux.tx_ring->len > 0) {
             ssize_t w = ring_flush_fd(ctx->mux.tx_ring, ctx->mux.tunnel_fd);
@@ -1132,7 +1132,7 @@ static void mux_handle_tunnel_io(proxy_ctx_t *ctx, uint32_t ev) {
         }
     }
 
-    if (ev & (POLL_READ | POLL_EOF)) {
+    if (ev & (ORB_POLL_READ | ORB_POLL_EOF)) {
         for (int iter = 0; iter < 16; iter++) {
             if (ctx->mux.tunnel_fd < 0) return;
 
@@ -1182,7 +1182,7 @@ static void mux_handle_tunnel_io(proxy_ctx_t *ctx, uint32_t ev) {
         }
     }
 
-    if ((ev & POLL_ERR) && ctx->mux.tunnel_fd >= 0) {
+    if ((ev & ORB_POLL_ERR) && ctx->mux.tunnel_fd >= 0) {
         mux_close_tunnel(ctx);
     }
 }
@@ -1247,21 +1247,21 @@ static void direct_destroy(proxy_ctx_t *ctx, direct_conn_t *c) {
 
 static void direct_update_poll(proxy_ctx_t *ctx, direct_conn_t *c) {
     if (c->u_connecting) {
-        (void)poller_set(ctx->poller, c->cfd, POLL_NONE);
-        (void)poller_set(ctx->poller, c->ufd, POLL_WRITE);
+        (void)poller_set(ctx->poller, c->cfd, ORB_POLL_NONE);
+        (void)poller_set(ctx->poller, c->ufd, ORB_POLL_WRITE);
         return;
     }
-    uint32_t cmask = POLL_NONE;
-    uint32_t umask = POLL_NONE;
+    uint32_t cmask = ORB_POLL_NONE;
+    uint32_t umask = ORB_POLL_NONE;
 
     size_t c2u_pend = direct_dir_pending(&c->c2u);
     size_t u2c_pend = direct_dir_pending(&c->u2c);
 
-    if (!c->c2u.eof_in && c2u_pend < ORB_RING_CAP) cmask |= POLL_READ;
-    if (u2c_pend > 0) cmask |= POLL_WRITE;
+    if (!c->c2u.eof_in && c2u_pend < ORB_RING_CAP) cmask |= ORB_POLL_READ;
+    if (u2c_pend > 0) cmask |= ORB_POLL_WRITE;
 
-    if (!c->u2c.eof_in && u2c_pend < ORB_RING_CAP) umask |= POLL_READ;
-    if (c2u_pend > 0) umask |= POLL_WRITE;
+    if (!c->u2c.eof_in && u2c_pend < ORB_RING_CAP) umask |= ORB_POLL_READ;
+    if (c2u_pend > 0) umask |= ORB_POLL_WRITE;
 
     (void)poller_set(ctx->poller, c->cfd, cmask);
     (void)poller_set(ctx->poller, c->ufd, umask);
@@ -1395,32 +1395,32 @@ static void direct_handle_io(proxy_ctx_t *ctx, direct_conn_t *c, bool is_client,
     uint64_t *c2u_cnt = (c->route_idx >= 0) ? &ctx->routes[c->route_idx].bytes_c2u : NULL;
     uint64_t *u2c_cnt = (c->route_idx >= 0) ? &ctx->routes[c->route_idx].bytes_u2c : NULL;
 
-    if (ev & POLL_ERR) {
+    if (ev & ORB_POLL_ERR) {
         direct_destroy(ctx, c);
         return;
     }
 
     if (is_client) {
-        if ((ev & POLL_WRITE) && direct_dir_pending(&c->u2c) > 0) {
+        if ((ev & ORB_POLL_WRITE) && direct_dir_pending(&c->u2c) > 0) {
             if (direct_pump_dir(ctx, &c->u2c, c->ufd, c->cfd, u2c_cnt) < 0) {
                 direct_destroy(ctx, c);
                 return;
             }
         }
-        if (ev & (POLL_READ | POLL_EOF)) {
+        if (ev & (ORB_POLL_READ | ORB_POLL_EOF)) {
             if (direct_pump_dir(ctx, &c->c2u, c->cfd, c->ufd, c2u_cnt) < 0) {
                 direct_destroy(ctx, c);
                 return;
             }
         }
     } else {
-        if ((ev & POLL_WRITE) && direct_dir_pending(&c->c2u) > 0) {
+        if ((ev & ORB_POLL_WRITE) && direct_dir_pending(&c->c2u) > 0) {
             if (direct_pump_dir(ctx, &c->c2u, c->cfd, c->ufd, c2u_cnt) < 0) {
                 direct_destroy(ctx, c);
                 return;
             }
         }
-        if (ev & (POLL_READ | POLL_EOF)) {
+        if (ev & (ORB_POLL_READ | ORB_POLL_EOF)) {
             if (direct_pump_dir(ctx, &c->u2c, c->ufd, c->cfd, u2c_cnt) < 0) {
                 direct_destroy(ctx, c);
                 return;
@@ -1497,7 +1497,7 @@ static void route_handle_accept(proxy_ctx_t *ctx, int route_idx) {
                 fp->ufd = ufd;
                 fp->route_idx = route_idx;
                 fd_register(ctx, ufd, FD_FDPASS_PENDING, fp, route_idx);
-                (void)poller_set(ctx->poller, ufd, POLL_WRITE);
+                (void)poller_set(ctx->poller, ufd, ORB_POLL_WRITE);
             }
             continue;
         }
@@ -1531,7 +1531,7 @@ static void route_handle_accept(proxy_ctx_t *ctx, int route_idx) {
             r->active_conns++;
             mux_insert_stream(ctx, st);
             fd_register(ctx, cfd, FD_MUX_STREAM_LOCAL, st, -1);
-            mux_handle_stream_local_io(ctx, st, POLL_READ);
+            mux_handle_stream_local_io(ctx, st, ORB_POLL_READ);
             continue;
         }
 
@@ -1718,7 +1718,7 @@ proxy_ctx_t *proxy_create(const char *control_sock_path) {
             if (ctx->ctl_fd >= 0) {
                 strncpy(ctx->ctl_path, control_sock_path, sizeof(ctx->ctl_path) - 1);
                 fd_register(ctx, ctx->ctl_fd, FD_CTL_LISTENER, NULL, -1);
-                (void)poller_set(ctx->poller, ctx->ctl_fd, POLL_READ);
+                (void)poller_set(ctx->poller, ctx->ctl_fd, ORB_POLL_READ);
                 log_info("control socket listening at %s", ctx->ctl_path);
             }
         }
@@ -1782,7 +1782,7 @@ int proxy_configure_mux_listen(proxy_ctx_t *ctx, const char *uri) {
     ctx->mux.is_server = true;
     ctx->mux.listen_fd = fd;
     fd_register(ctx, fd, FD_MUX_LISTENER, NULL, -1);
-    (void)poller_set(ctx->poller, fd, POLL_READ);
+    (void)poller_set(ctx->poller, fd, ORB_POLL_READ);
     log_info("ORBMUX v2 %s tunnel listening on %s",
              ctx->mux.use_shm ? "SHM-ring" : "stream", ctx->mux.ep.raw);
     return 0;
@@ -1867,7 +1867,7 @@ int proxy_apply_config(proxy_ctx_t *ctx, const proxy_config_t *cfg) {
     for (size_t i = 0; i < ctx->route_count; i++) {
         ctx->routes[i] = new_routes[i];
         fd_register(ctx, ctx->routes[i].listen_fd, FD_ROUTE_LISTENER, NULL, (int)i);
-        (void)poller_set(ctx->poller, ctx->routes[i].listen_fd, POLL_READ);
+        (void)poller_set(ctx->poller, ctx->routes[i].listen_fd, ORB_POLL_READ);
         log_info("route[%s]: %s -> %s",
                  ctx->routes[i].name,
                  ctx->routes[i].listen_ep.raw,

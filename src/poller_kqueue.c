@@ -59,18 +59,18 @@ void poller_destroy(poller_t *p) {
 int poller_set(poller_t *p, int fd, uint32_t mask) {
     if (ensure_mask_cap(p, fd) < 0) return -1;
     uint8_t old = p->masks[fd];
-    uint8_t want = (uint8_t)(mask & (POLL_READ | POLL_WRITE));
+    uint8_t want = (uint8_t)(mask & (ORB_POLL_READ | ORB_POLL_WRITE));
     if (old == want) return 0; /* 0-syscall fast path */
 
     struct kevent changes[2];
     int n = 0;
 
-    if ((old & POLL_READ) != (want & POLL_READ)) {
-        uint16_t flags = (want & POLL_READ) ? (EV_ADD | EV_ENABLE) : EV_DELETE;
+    if ((old & ORB_POLL_READ) != (want & ORB_POLL_READ)) {
+        uint16_t flags = (want & ORB_POLL_READ) ? (EV_ADD | EV_ENABLE) : EV_DELETE;
         EV_SET(&changes[n++], (uintptr_t)fd, EVFILT_READ, flags, 0, 0, NULL);
     }
-    if ((old & POLL_WRITE) != (want & POLL_WRITE)) {
-        uint16_t flags = (want & POLL_WRITE) ? (EV_ADD | EV_ENABLE) : EV_DELETE;
+    if ((old & ORB_POLL_WRITE) != (want & ORB_POLL_WRITE)) {
+        uint16_t flags = (want & ORB_POLL_WRITE) ? (EV_ADD | EV_ENABLE) : EV_DELETE;
         EV_SET(&changes[n++], (uintptr_t)fd, EVFILT_WRITE, flags, 0, 0, NULL);
     }
 
@@ -90,10 +90,10 @@ void poller_del(poller_t *p, int fd) {
 
     struct kevent changes[2];
     int n = 0;
-    if (old & POLL_READ) {
+    if (old & ORB_POLL_READ) {
         EV_SET(&changes[n++], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     }
-    if (old & POLL_WRITE) {
+    if (old & ORB_POLL_WRITE) {
         EV_SET(&changes[n++], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     }
     if (n > 0) {
@@ -127,11 +127,11 @@ int poller_wait(poller_t *p, poll_event_t *events, int max_events, int timeout_m
     int out_n = 0;
     for (int i = 0; i < n; i++) {
         int fd = (int)p->evbuf[i].ident;
-        uint32_t ev = POLL_NONE;
-        if (p->evbuf[i].filter == EVFILT_READ) ev |= POLL_READ;
-        if (p->evbuf[i].filter == EVFILT_WRITE) ev |= POLL_WRITE;
-        if (p->evbuf[i].flags & EV_EOF) ev |= POLL_EOF;
-        if (p->evbuf[i].flags & EV_ERROR) ev |= POLL_ERR;
+        uint32_t ev = ORB_POLL_NONE;
+        if (p->evbuf[i].filter == EVFILT_READ) ev |= ORB_POLL_READ;
+        if (p->evbuf[i].filter == EVFILT_WRITE) ev |= ORB_POLL_WRITE;
+        if (p->evbuf[i].flags & EV_EOF) ev |= ORB_POLL_EOF;
+        if (p->evbuf[i].flags & EV_ERROR) ev |= ORB_POLL_ERR;
 
         /* Coalesce consecutive READ + WRITE events for the same fd */
         if (out_n > 0 && events[out_n - 1].fd == fd) {
