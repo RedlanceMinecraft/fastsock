@@ -18,7 +18,15 @@ jobs:
         run: |
           make clean
           make
-          python3 tests/test_and_bench.py
+          make tests/stress_10k
+          ulimit -n 131072 || ulimit -n 65536 || true
+          ORB_POLLER=io_uring python3 tests/test_and_bench.py --mode test
+          ORB_POLLER=epoll python3 tests/test_and_bench.py --mode test
+          ./tests/stress_10k ./orb-sockd dax io_uring 30000 40000
+          ./tests/stress_10k ./orb-sockd shm io_uring 30000 40000
+          ./tests/stress_10k ./orb-sockd tcp io_uring 4000 2000
+          ./tests/stress_10k ./orb-sockd dax epoll 30000 40000
+          ./tests/stress_10k ./orb-sockd tcp epoll 4000 2000
           make bench-fastsock
       - uses: actions/upload-artifact@v4
         with:
@@ -38,7 +46,12 @@ jobs:
         run: |
           make clean
           make
-          python3 tests/test_and_bench.py
+          make tests/stress_10k
+          ulimit -n 65536 || ulimit -n 10240 || true
+          python3 tests/test_and_bench.py --mode test
+          ./tests/stress_10k ./orb-sockd dax kqueue 10000 60000
+          ./tests/stress_10k ./orb-sockd shm kqueue 10000 60000
+          ./tests/stress_10k ./orb-sockd tcp kqueue 4000 2000
           make bench-fastsock
       - uses: actions/download-artifact@v4
         with:

@@ -30,6 +30,20 @@ static int ensure_mask_cap(poller_t *p, int fd) {
     return 0;
 }
 
+poller_t *poller_create_backend(const char *backend) {
+    if (backend && backend[0] != '\0' &&
+        strcmp(backend, "auto") != 0 && strcmp(backend, "kqueue") != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return poller_create();
+}
+
+const char *poller_backend_name(const poller_t *p) {
+    (void)p;
+    return "kqueue";
+}
+
 poller_t *poller_create(void) {
     poller_t *p = calloc(1, sizeof(*p));
     if (!p) return NULL;

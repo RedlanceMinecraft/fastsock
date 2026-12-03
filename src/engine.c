@@ -27,13 +27,18 @@
 
 /* ---------- Slab-pooled page-aligned ring buffers (zero malloc on hot path) ---------- */
 
-static ring_buf_t *ring_acquire(ring_buf_t **pool, size_t cap) {
-    if (*pool && (*pool)->cap == cap) {
-        ring_buf_t *r = *pool;
-        *pool = r->pool_next;
-        r->pool_next = NULL;
-        r->head = r->tail = r->len = 0;
-        return r;
+static ring_buf_t *ring_acquire(ring_buf_t **pool, size_t *pool_count, size_t cap) {
+    ring_buf_t **pp = pool;
+    while (*pp) {
+        if ((*pp)->cap == cap) {
+            ring_buf_t *r = *pp;
+            *pp = r->pool_next;
+            r->pool_next = NULL;
+            if (*pool_count > 0) (*pool_count)--;
+            r->head = r->tail = r->len = 0;
+            return r;
+        }
+        pp = &(*pp)->pool_next;
     }
     ring_buf_t *r = calloc(1, sizeof(*r));
     if (!r) return NULL;
@@ -47,11 +52,40 @@ static ring_buf_t *ring_acquire(ring_buf_t **pool, size_t cap) {
     return r;
 }
 
-static void ring_release(ring_buf_t **pool, ring_buf_t *r) {
+static void ring_release(ring_buf_t **pool, size_t *pool_count, ring_buf_t *r) {
     if (!r) return;
+    if (*pool_count >= ORB_RING_POOL_MAX || r->cap > ORB_RING_CAP) {
+        free(r->data);
+        free(r);
+        return;
+    }
     r->head = r->tail = r->len = 0;
     r->pool_next = *pool;
     *pool = r;
+    (*pool_count)++;
+}
+
+static int ring_grow(ring_buf_t *r, size_t needed, size_t max_cap) {
+    if (r->cap - r->len >= needed) return 0;
+    size_t new_cap = r->cap ? r->cap * 2 : 65536;
+    while (new_cap - r->len < needed && new_cap < max_cap) {
+        new_cap *= 2;
+    }
+    if (new_cap > max_cap) new_cap = max_cap;
+    if (new_cap - r->len < needed) return -1;
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096, new_cap) != 0) return -1;
+    uint8_t *nd = (uint8_t *)mem;
+    size_t first = r->cap - r->head;
+    if (first > r->len) first = r->len;
+    if (first > 0) memcpy(nd, r->data + r->head, first);
+    if (r->len > first) memcpy(nd + first, r->data, r->len - first);
+    free(r->data);
+    r->data = nd;
+    r->cap = new_cap;
+    r->head = 0;
+    r->tail = r->len;
+    return 0;
 }
 
 static void ring_pool_free(ring_buf_t **pool) {
@@ -169,14 +203,17 @@ typedef struct mux_stream {
     struct mux_stream *list_prev, *list_next;
 } mux_stream_t;
 
-#define MUX_HASH_BUCKETS 1024
+#define MUX_HASH_BUCKETS 65536
 
 typedef struct {
     bool enabled;
     bool is_server;
-    bool use_shm;        /* true when ep.kind == EP_SHM */
-    bool shm_ready;      /* true once SCM_RIGHTS SHM FD handshake completes */
+    bool use_shm;        /* true when ep.kind == EP_SHM or dax:// */
+    bool use_dax;        /* true when dax://<file>@<doorbell_uri> (cross-VM virtio-fs DAX) */
+    bool dax_verified;   /* true on Linux when dax_path is confirmed on virtiofs with -o dax */
+    bool shm_ready;      /* true once SCM_RIGHTS or DAX ready-byte handshake completes */
     bool shm_tx_paused;  /* true when streams paused waiting for SHM TX space */
+    char dax_path[ORB_MAX_URI];
     orb_shm_chan_t shm;
 
     endpoint_t ep;
@@ -227,6 +264,7 @@ struct proxy_ctx {
     mux_state_t mux;
 
     ring_buf_t *ring_pool;
+    size_t ring_pool_count;
     uint8_t *scratch_buf;
 
     char ctl_path[ORB_MAX_URI];
@@ -294,16 +332,56 @@ static inline void shm_maybe_ring_doorbell(proxy_ctx_t *ctx) {
     }
 }
 
+static inline size_t shm_total_tx_avail(orb_shm_chan_t *ch) {
+    uint64_t used = ch->cached_tx_w - ch->cached_tx_r;
+    size_t avail = ch->cap - (size_t)used;
+    if (avail < (ch->cap >> 1)) {
+        ch->cached_tx_r = atomic_load_explicit(ch->tx_r, memory_order_acquire);
+        used = ch->cached_tx_w - ch->cached_tx_r;
+        avail = ch->cap - (size_t)used;
+    }
+    return avail;
+}
+
+static inline size_t shm_total_rx_avail(orb_shm_chan_t *ch) {
+    uint64_t avail = ch->cached_rx_w - ch->cached_rx_r;
+    if (avail < (ch->cap >> 1)) {
+        ch->cached_rx_w = atomic_load_explicit(ch->rx_w, memory_order_acquire);
+        avail = ch->cached_rx_w - ch->cached_rx_r;
+    }
+    return (size_t)avail;
+}
+
+static inline void shm_copy_out(const orb_shm_chan_t *ch, uint64_t pos, uint8_t *dst, size_t len) {
+    size_t off = (size_t)(pos & ch->mask);
+    if (!ch->linear_mode || off + len <= ch->cap) {
+        memcpy(dst, ch->rx_ring + off, len);
+    } else {
+        size_t first = ch->cap - off;
+        memcpy(dst, ch->rx_ring + off, first);
+        memcpy(dst + first, ch->rx_ring, len - first);
+    }
+}
+
+static inline void shm_write_bytes(orb_shm_chan_t *ch, uint64_t pos, const uint8_t *src, size_t len) {
+    size_t off = (size_t)(pos & ch->mask);
+    if (!ch->linear_mode || off + len <= ch->cap) {
+        memcpy(ch->tx_ring + off, src, len);
+    } else {
+        size_t first = ch->cap - off;
+        memcpy(ch->tx_ring + off, src, first);
+        memcpy(ch->tx_ring, src + first, len - first);
+    }
+}
+
 static inline bool mux_tx_congested(proxy_ctx_t *ctx) {
     if (ctx->mux.use_shm) {
-        size_t avail = 0;
-        (void)orb_shm_write_acquire(&ctx->mux.shm, &avail);
-        return avail < (ORB_MUX_MAX_FRAME + ORBMUX_HDR_SIZE);
+        return shm_total_tx_avail(&ctx->mux.shm) < (ORB_MUX_MAX_FRAME + ORBMUX_HDR_SIZE);
     }
 #if defined(__linux__)
     if (ctx->mux.splice_rem > 0) return true;
 #endif
-    return ctx->mux.tx_ring && ctx->mux.tx_ring->len >= (ctx->mux.tx_ring->cap * 3) / 4;
+    return ctx->mux.tx_ring && ctx->mux.tx_ring->len >= ORB_MUX_TX_PAUSE_AT;
 }
 
 static void mux_pause_or_resume_all_streams(proxy_ctx_t *ctx) {
@@ -324,22 +402,24 @@ static int mux_send_frame(proxy_ctx_t *ctx, uint8_t type, uint32_t stream_id,
 
     size_t total = ORBMUX_HDR_SIZE + payload_len;
 
-    /* SHM fast-path: direct lock-free write into double-mapped peer shared memory! */
+    /* SHM / DAX fast-path: direct lock-free write into peer shared memory! */
     if (ctx->mux.use_shm) {
-        size_t avail = 0;
-        uint8_t *slot = orb_shm_write_acquire(&ctx->mux.shm, &avail);
-        for (int spin = 0; avail < total && spin < 200; spin++) {
+        size_t avail = shm_total_tx_avail(&ctx->mux.shm);
+        for (int spin = 0; avail < total && spin < 400; spin++) {
             shm_maybe_ring_doorbell(ctx);
             orb_cpu_relax();
-            slot = orb_shm_write_acquire(&ctx->mux.shm, &avail);
+            avail = shm_total_tx_avail(&ctx->mux.shm);
         }
         if (avail < total) {
             log_err("shm ring full for control frame, resetting tunnel");
             mux_close_tunnel(ctx);
             return -1;
         }
-        memcpy(slot, &hdr, ORBMUX_HDR_SIZE);
-        if (payload_len > 0) memcpy(slot + ORBMUX_HDR_SIZE, payload, payload_len);
+        uint64_t pos = ctx->mux.shm.cached_tx_w;
+        shm_write_bytes(&ctx->mux.shm, pos, (const uint8_t *)&hdr, ORBMUX_HDR_SIZE);
+        if (payload_len > 0) {
+            shm_write_bytes(&ctx->mux.shm, pos + ORBMUX_HDR_SIZE, (const uint8_t *)payload, payload_len);
+        }
         orb_shm_write_commit(&ctx->mux.shm, total);
         shm_maybe_ring_doorbell(ctx);
         return 0;
@@ -370,28 +450,28 @@ static int mux_send_frame(proxy_ctx_t *ctx, uint8_t type, uint32_t stream_id,
             w = 0;
         }
         size_t off = (size_t)w;
+        size_t rem_push = total - off;
+        if (ring_grow(ctx->mux.tx_ring, rem_push, ORB_MUX_TX_MAX_CAP) < 0) {
+            log_err("mux tx_ring max cap reached (%zu bytes), resetting tunnel", ctx->mux.tx_ring->cap);
+            mux_close_tunnel(ctx);
+            return -1;
+        }
         if (off < ORBMUX_HDR_SIZE) {
-            if (ring_push(ctx->mux.tx_ring, ((const uint8_t *)&hdr) + off, ORBMUX_HDR_SIZE - off) < ORBMUX_HDR_SIZE - off) {
-                mux_close_tunnel(ctx);
-                return -1;
-            }
-            if (payload_len > 0 && ring_push(ctx->mux.tx_ring, (const uint8_t *)payload, payload_len) < payload_len) {
-                mux_close_tunnel(ctx);
-                return -1;
+            (void)ring_push(ctx->mux.tx_ring, ((const uint8_t *)&hdr) + off, ORBMUX_HDR_SIZE - off);
+            if (payload_len > 0) {
+                (void)ring_push(ctx->mux.tx_ring, (const uint8_t *)payload, payload_len);
             }
         } else {
             size_t poff = off - ORBMUX_HDR_SIZE;
-            if (ring_push(ctx->mux.tx_ring, ((const uint8_t *)payload) + poff, payload_len - poff) < payload_len - poff) {
-                mux_close_tunnel(ctx);
-                return -1;
-            }
+            (void)ring_push(ctx->mux.tx_ring, ((const uint8_t *)payload) + poff, payload_len - poff);
         }
         mux_update_tunnel_poll(ctx);
         return 0;
     }
 
-    if (ctx->mux.tx_ring->cap - ctx->mux.tx_ring->len < total) {
-        log_err("mux tx_ring overflow, resetting tunnel");
+    if (ring_grow(ctx->mux.tx_ring, total, ORB_MUX_TX_MAX_CAP) < 0) {
+        log_err("mux tx_ring overflow (%zu/%zu), resetting tunnel",
+                ctx->mux.tx_ring->len, ctx->mux.tx_ring->cap);
         mux_close_tunnel(ctx);
         return -1;
     }
@@ -462,7 +542,7 @@ static void mux_destroy_stream(proxy_ctx_t *ctx, mux_stream_t *st, bool send_rst
         ctx->exports[st->export_idx].active_streams--;
     }
     if (st->tx_local) {
-        ring_release(&ctx->ring_pool, st->tx_local);
+        ring_release(&ctx->ring_pool, &ctx->ring_pool_count, st->tx_local);
         st->tx_local = NULL;
     }
     mux_unlink_stream(ctx, st);
@@ -595,28 +675,46 @@ static void mux_handle_accept(proxy_ctx_t *ctx) {
             close(fd);
             continue;
         }
-        tune_stream_socket(fd, ctx->mux.ep.kind);
+        tune_tunnel_socket(fd, ctx->mux.ep.kind);
         if (ctx->mux.tunnel_fd >= 0) {
             log_info("replacing existing mux tunnel connection");
             mux_close_tunnel(ctx);
         }
 
         if (ctx->mux.use_shm) {
-            if (orb_shm_create(&ctx->mux.shm, ORB_SHM_DEFAULT_SZ) < 0) {
-                log_err("orb_shm_create failed: %s", strerror(errno));
-                close(fd);
-                continue;
+            if (ctx->mux.use_dax) {
+                if (orb_shm_open_dax(&ctx->mux.shm, ctx->mux.dax_path, ORB_SHM_DEFAULT_SZ, true) < 0) {
+                    log_err("orb_shm_open_dax(%s) failed: %s", ctx->mux.dax_path, strerror(errno));
+                    close(fd);
+                    continue;
+                }
+                uint8_t ready = 'R';
+                if (write_nosig(fd, &ready, 1) != 1) {
+                    log_err("dax ready handshake send failed: %s", strerror(errno));
+                    orb_shm_close(&ctx->mux.shm);
+                    close(fd);
+                    continue;
+                }
+                ctx->mux.shm_ready = true;
+                log_info("ORBMUX v2 cross-VM DAX SHM tunnel (%u MiB duplex, file=%s) ready on %s",
+                         (ORB_SHM_DEFAULT_SZ * 2U) / (1024U * 1024U), ctx->mux.dax_path, ctx->mux.ep.raw);
+            } else {
+                if (orb_shm_create(&ctx->mux.shm, ORB_SHM_DEFAULT_SZ) < 0) {
+                    log_err("orb_shm_create failed: %s", strerror(errno));
+                    close(fd);
+                    continue;
+                }
+                /* Hand SHM backing FD to connecting peer via SCM_RIGHTS */
+                if (send_fd_scm_rights(fd, ctx->mux.shm.shm_fd) < 0) {
+                    log_err("send_fd_scm_rights(shm_fd) failed: %s", strerror(errno));
+                    orb_shm_close(&ctx->mux.shm);
+                    close(fd);
+                    continue;
+                }
+                ctx->mux.shm_ready = true;
+                log_info("ORBMUX v2 SHM double-mapped tunnel (%u MiB duplex) ready on %s",
+                         (ORB_SHM_DEFAULT_SZ * 2U) / (1024U * 1024U), ctx->mux.ep.raw);
             }
-            /* Hand SHM backing FD to connecting peer via SCM_RIGHTS */
-            if (send_fd_scm_rights(fd, ctx->mux.shm.shm_fd) < 0) {
-                log_err("send_fd_scm_rights(shm_fd) failed: %s", strerror(errno));
-                orb_shm_close(&ctx->mux.shm);
-                close(fd);
-                continue;
-            }
-            ctx->mux.shm_ready = true;
-            log_info("ORBMUX v2 SHM double-mapped tunnel (%u MiB duplex) ready on %s",
-                     (ORB_SHM_DEFAULT_SZ * 2U) / (1024U * 1024U), ctx->mux.ep.raw);
         } else {
             log_info("ORBMUX v2 tunnel accepted on %s", ctx->mux.ep.raw);
         }
@@ -629,20 +727,20 @@ static void mux_handle_accept(proxy_ctx_t *ctx) {
     }
 }
 
-/* Drains all ready frames directly from double-mapped SHM RX ring (0 syscalls, 0 memmove!) */
+/* Drains all ready frames directly from SHM / DAX RX ring (0 syscalls, 0 memcpy on fast path!) */
 static bool mux_shm_drain_rx(proxy_ctx_t *ctx) {
     if (!ctx->mux.use_shm || !ctx->mux.shm_ready) return false;
 
     bool did_work = false;
     for (int batch = 0; batch < 16; batch++) {
-        size_t avail = 0;
-        const uint8_t *ptr = orb_shm_read_acquire(&ctx->mux.shm, &avail);
+        size_t avail = shm_total_rx_avail(&ctx->mux.shm);
         if (avail < ORBMUX_HDR_SIZE) break;
 
         size_t consumed = 0;
+        uint64_t rbase = ctx->mux.shm.cached_rx_r;
         while (avail - consumed >= ORBMUX_HDR_SIZE) {
             mux_hdr_t hdr;
-            memcpy(&hdr, ptr + consumed, ORBMUX_HDR_SIZE);
+            shm_copy_out(&ctx->mux.shm, rbase + consumed, (uint8_t *)&hdr, ORBMUX_HDR_SIZE);
             uint32_t plen = (hdr.type == MUX_FRAME_OPEN || hdr.type == MUX_FRAME_DATA) ? hdr.length : 0;
             if (plen > ORB_MUX_MAX_FRAME) {
                 log_err("shm mux invalid frame payload %u", plen);
@@ -651,7 +749,19 @@ static bool mux_shm_drain_rx(proxy_ctx_t *ctx) {
             }
             if (avail - consumed < ORBMUX_HDR_SIZE + plen) break;
 
-            mux_dispatch_frame(ctx, &hdr, ptr + consumed + ORBMUX_HDR_SIZE);
+            const uint8_t *payload = NULL;
+            if (plen > 0) {
+                uint64_t ppos = rbase + consumed + ORBMUX_HDR_SIZE;
+                size_t poff = (size_t)(ppos & ctx->mux.shm.mask);
+                if (!ctx->mux.shm.linear_mode || poff + plen <= ctx->mux.shm.cap) {
+                    payload = ctx->mux.shm.rx_ring + poff;
+                } else {
+                    shm_copy_out(&ctx->mux.shm, ppos, ctx->scratch_buf, plen);
+                    payload = ctx->scratch_buf;
+                }
+            }
+
+            mux_dispatch_frame(ctx, &hdr, payload);
             if (!ctx->mux.shm_ready) return true;
             consumed += ORBMUX_HDR_SIZE + plen;
         }
@@ -685,7 +795,7 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
                 ctx->stats.mux_bytes += (uint64_t)w;
                 mux_maybe_grant_window(ctx, st, (uint32_t)w);
                 if (st->tx_local->len == 0) {
-                    ring_release(&ctx->ring_pool, st->tx_local);
+                    ring_release(&ctx->ring_pool, &ctx->ring_pool_count, st->tx_local);
                     st->tx_local = NULL;
                 }
             } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -705,7 +815,7 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
             ctx->stats.mux_bytes += (uint64_t)w;
             mux_maybe_grant_window(ctx, st, (uint32_t)w);
             if (st->tx_local->len == 0) {
-                ring_release(&ctx->ring_pool, st->tx_local);
+                ring_release(&ctx->ring_pool, &ctx->ring_pool_count, st->tx_local);
                 st->tx_local = NULL;
             }
         } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -721,28 +831,44 @@ static void mux_handle_stream_local_io(proxy_ctx_t *ctx, mux_stream_t *st, uint3
             if (st->send_win == 0) break;
             uint32_t max_chunk = st->send_win < ORB_MUX_MAX_FRAME ? st->send_win : ORB_MUX_MAX_FRAME;
 
-            /* Path 1: Lock-Free Double-Mapped SHM Tunnel (reads directly into peer SHM, 0 memcpy, 0 tunnel syscalls!) */
+            /* Path 1: Lock-Free SHM / Cross-VM DAX Tunnel (reads directly into peer SHM, 0 tunnel syscalls!) */
             if (ctx->mux.use_shm) {
                 /* Reserve 64 KiB headroom so 12B control frames (WINDOW/FIN/RST/OPEN) can never starve */
                 const size_t ctrl_reserve = 65536;
-                size_t avail = 0;
-                uint8_t *slot = orb_shm_write_acquire(&ctx->mux.shm, &avail);
-                if (avail <= ORBMUX_HDR_SIZE + ctrl_reserve) {
+                size_t total_avail = shm_total_tx_avail(&ctx->mux.shm);
+                if (total_avail <= ORBMUX_HDR_SIZE + ctrl_reserve) {
                     ctx->mux.shm_tx_paused = true;
                     shm_maybe_ring_doorbell(ctx);
                     break;
                 }
-                size_t room = avail - ORBMUX_HDR_SIZE - ctrl_reserve;
+                size_t room = total_avail - ORBMUX_HDR_SIZE - ctrl_reserve;
                 if (room > max_chunk) room = max_chunk;
 
-                ssize_t n = read(st->local_fd, slot + ORBMUX_HDR_SIZE, room);
+                size_t contig = 0;
+                uint8_t *slot = orb_shm_write_acquire(&ctx->mux.shm, &contig);
+                bool direct_slot = (!ctx->mux.shm.linear_mode || contig > ORBMUX_HDR_SIZE + 256);
+                ssize_t n;
+                if (direct_slot) {
+                    if (room > contig - ORBMUX_HDR_SIZE) room = contig - ORBMUX_HDR_SIZE;
+                    n = read(st->local_fd, slot + ORBMUX_HDR_SIZE, room);
+                } else {
+                    n = read(st->local_fd, ctx->scratch_buf, room);
+                }
                 if (n > 0) {
-                    mux_hdr_t *hdr = (mux_hdr_t *)slot;
-                    hdr->version = ORBMUX_VERSION;
-                    hdr->type = MUX_FRAME_DATA;
-                    hdr->flags = 0;
-                    hdr->stream_id = st->id;
-                    hdr->length = (uint32_t)n;
+                    mux_hdr_t hdr = {
+                        .version = ORBMUX_VERSION,
+                        .type = MUX_FRAME_DATA,
+                        .flags = 0,
+                        .stream_id = st->id,
+                        .length = (uint32_t)n
+                    };
+                    if (direct_slot) {
+                        memcpy(slot, &hdr, ORBMUX_HDR_SIZE);
+                    } else {
+                        uint64_t pos = ctx->mux.shm.cached_tx_w;
+                        shm_write_bytes(&ctx->mux.shm, pos, (const uint8_t *)&hdr, ORBMUX_HDR_SIZE);
+                        shm_write_bytes(&ctx->mux.shm, pos + ORBMUX_HDR_SIZE, ctx->scratch_buf, (size_t)n);
+                    }
                     orb_shm_write_commit(&ctx->mux.shm, ORBMUX_HDR_SIZE + (size_t)n);
                     shm_maybe_ring_doorbell(ctx);
 
@@ -986,33 +1112,15 @@ static void mux_dispatch_frame(proxy_ctx_t *ctx, const mux_hdr_t *hdr, const uin
         if (off < hdr->length) {
             size_t rem = hdr->length - off;
             if (!st->tx_local) {
-                st->tx_local = ring_acquire(&ctx->ring_pool, ORB_RING_CAP);
+                st->tx_local = ring_acquire(&ctx->ring_pool, &ctx->ring_pool_count, ORB_STREAM_RING_CAP);
                 if (!st->tx_local) {
                     mux_destroy_stream(ctx, st, true);
                     return;
                 }
             }
-            if (st->tx_local->cap - st->tx_local->len < rem) {
-                size_t new_cap = st->tx_local->cap * 2;
-                while (new_cap - st->tx_local->len < rem && new_cap <= ORB_MUX_INIT_WIN * 2) {
-                    new_cap *= 2;
-                }
-                uint8_t *nd = malloc(new_cap);
-                if (!nd) {
-                    mux_destroy_stream(ctx, st, true);
-                    return;
-                }
-                size_t first = st->tx_local->cap - st->tx_local->head;
-                if (first > st->tx_local->len) first = st->tx_local->len;
-                memcpy(nd, st->tx_local->data + st->tx_local->head, first);
-                if (st->tx_local->len > first) {
-                    memcpy(nd + first, st->tx_local->data, st->tx_local->len - first);
-                }
-                free(st->tx_local->data);
-                st->tx_local->data = nd;
-                st->tx_local->cap = new_cap;
-                st->tx_local->head = 0;
-                st->tx_local->tail = st->tx_local->len;
+            if (ring_grow(st->tx_local, rem, ORB_MUX_INIT_WIN * 2) < 0) {
+                mux_destroy_stream(ctx, st, true);
+                return;
             }
             (void)ring_push(st->tx_local, payload + off, rem);
             mux_update_stream_poll(ctx, st);
@@ -1065,27 +1173,47 @@ static void mux_handle_tunnel_io(proxy_ctx_t *ctx, uint32_t ev) {
         }
     }
 
-    /* SHM mode: first readable event delivers SHM FD via SCM_RIGHTS; subsequent events are wakeups */
+    /* SHM / DAX mode: first readable event completes handshake; subsequent events are wakeups */
     if (ctx->mux.use_shm) {
         if (!ctx->mux.shm_ready) {
             if (ev & (ORB_POLL_READ | ORB_POLL_EOF)) {
-                int shm_fd = recv_fd_scm_rights(ctx->mux.tunnel_fd);
-                if (shm_fd < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-                    mux_close_tunnel(ctx);
-                    return;
+                if (ctx->mux.use_dax) {
+                    uint8_t ready = 0;
+                    ssize_t r = read(ctx->mux.tunnel_fd, &ready, 1);
+                    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                    if (r != 1 || ready != 'R') {
+                        mux_close_tunnel(ctx);
+                        return;
+                    }
+                    if (orb_shm_open_dax(&ctx->mux.shm, ctx->mux.dax_path, ORB_SHM_DEFAULT_SZ, false) < 0) {
+                        log_err("orb_shm_open_dax(%s) attach failed: %s", ctx->mux.dax_path, strerror(errno));
+                        mux_close_tunnel(ctx);
+                        return;
+                    }
+                    ctx->mux.shm_ready = true;
+                    ctx->mux.reconnect_backoff_ms = 100;
+                    log_info("ORBMUX v2 cross-VM DAX SHM tunnel attached (%u MiB duplex, file=%s) via %s",
+                             (ctx->mux.shm.cap * 2U) / (1024U * 1024U), ctx->mux.dax_path, ctx->mux.ep.raw);
+                    mux_shm_drain_rx(ctx);
+                } else {
+                    int shm_fd = recv_fd_scm_rights(ctx->mux.tunnel_fd);
+                    if (shm_fd < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+                        mux_close_tunnel(ctx);
+                        return;
+                    }
+                    if (orb_shm_attach(&ctx->mux.shm, shm_fd, false) < 0) {
+                        log_err("orb_shm_attach failed: %s", strerror(errno));
+                        close(shm_fd);
+                        mux_close_tunnel(ctx);
+                        return;
+                    }
+                    ctx->mux.shm_ready = true;
+                    ctx->mux.reconnect_backoff_ms = 100;
+                    log_info("ORBMUX v2 SHM double-mapped tunnel attached (%u MiB duplex) via %s",
+                             (ctx->mux.shm.cap * 2U) / (1024U * 1024U), ctx->mux.ep.raw);
+                    mux_shm_drain_rx(ctx);
                 }
-                if (orb_shm_attach(&ctx->mux.shm, shm_fd, false) < 0) {
-                    log_err("orb_shm_attach failed: %s", strerror(errno));
-                    close(shm_fd);
-                    mux_close_tunnel(ctx);
-                    return;
-                }
-                ctx->mux.shm_ready = true;
-                ctx->mux.reconnect_backoff_ms = 100;
-                log_info("ORBMUX v2 SHM double-mapped tunnel attached (%u MiB duplex) via %s",
-                         (ctx->mux.shm.cap * 2U) / (1024U * 1024U), ctx->mux.ep.raw);
-                mux_shm_drain_rx(ctx);
             }
             return;
         }
@@ -1208,7 +1336,7 @@ static void direct_dir_cleanup(proxy_ctx_t *ctx, direct_dir_t *d) {
     d->pipe_fd[0] = d->pipe_fd[1] = -1;
 #endif
     if (d->ring) {
-        ring_release(&ctx->ring_pool, d->ring);
+        ring_release(&ctx->ring_pool, &ctx->ring_pool_count, d->ring);
         d->ring = NULL;
     }
 }
@@ -1277,7 +1405,7 @@ static int direct_pump_dir(proxy_ctx_t *ctx, direct_dir_t *d, int src_fd, int ds
             ctx->stats.buffered_bytes += (uint64_t)w;
             if (route_bytes) *route_bytes += (uint64_t)w;
             if (d->ring->len == 0) {
-                ring_release(&ctx->ring_pool, d->ring);
+                ring_release(&ctx->ring_pool, &ctx->ring_pool_count, d->ring);
                 d->ring = NULL;
             }
         } else if (w < 0) {
@@ -1355,7 +1483,7 @@ static int direct_pump_dir(proxy_ctx_t *ctx, direct_dir_t *d, int src_fd, int ds
                 }
                 if (w < r) {
                     if (!d->ring) {
-                        d->ring = ring_acquire(&ctx->ring_pool, ORB_RING_CAP);
+                        d->ring = ring_acquire(&ctx->ring_pool, &ctx->ring_pool_count, ORB_RING_CAP);
                         if (!d->ring) return -1;
                     }
                     (void)ring_push(d->ring, ctx->scratch_buf + w, (size_t)(r - w));
@@ -1602,11 +1730,20 @@ static void route_handle_accept(proxy_ctx_t *ctx, int route_idx) {
 /* ---------- Control & Metrics Unix Socket ---------- */
 
 int proxy_format_stats(const proxy_ctx_t *ctx, char *buf, size_t cap) {
+    const char *pname = poller_backend_name(ctx->poller);
+    char platform[64];
+#if defined(__linux__)
+    snprintf(platform, sizeof(platform), "linux-%s", pname);
+#else
+    snprintf(platform, sizeof(platform), "macos-%s", pname);
+#endif
     return snprintf(buf, cap,
         "{"
         "\"engine\":\"orb-sockd\","
         "\"platform\":\"%s\","
+        "\"poller\":\"%s\","
         "\"mux_transport\":\"%s\","
+        "\"dax_verified\":%s,"
         "\"mux_connected\":%s,"
         "\"routes\":%zu,"
         "\"exports\":%zu,"
@@ -1621,12 +1758,10 @@ int proxy_format_stats(const proxy_ctx_t *ctx, char *buf, size_t cap) {
         "\"buffered_bytes\":%llu,"
         "\"connect_errors\":%llu"
         "}\n",
-#if defined(__linux__)
-        "linux-epoll",
-#else
-        "macos-kqueue",
-#endif
-        !ctx->mux.enabled ? "none" : (ctx->mux.use_shm ? "shm-double-ring" : "tcp-orbmux-v2"),
+        platform,
+        pname,
+        !ctx->mux.enabled ? "none" : (ctx->mux.use_dax ? "dax-shm-ring" : (ctx->mux.use_shm ? "shm-double-ring" : "tcp-orbmux-v2")),
+        ctx->mux.dax_verified ? "true" : "false",
         mux_tunnel_ready(ctx) ? "true" : "false",
         ctx->route_count,
         ctx->export_count,
@@ -1699,7 +1834,7 @@ static int ensure_mux_stream_buffers(proxy_ctx_t *ctx) {
         ctx->mux.rx_cap = ORB_MUX_RX_CAP;
     }
     if (!ctx->mux.tx_ring) {
-        ctx->mux.tx_ring = ring_acquire(&ctx->ring_pool, ORB_MUX_TX_CAP);
+        ctx->mux.tx_ring = ring_acquire(&ctx->ring_pool, &ctx->ring_pool_count, ORB_MUX_TX_CAP);
         if (!ctx->mux.tx_ring) return -1;
     }
 #if defined(__linux__)
@@ -1713,10 +1848,18 @@ static int ensure_mux_stream_buffers(proxy_ctx_t *ctx) {
 }
 
 proxy_ctx_t *proxy_create(const char *control_sock_path) {
+    return proxy_create_with_poller(control_sock_path, NULL);
+}
+
+const char *proxy_poller_name(const proxy_ctx_t *ctx) {
+    return ctx ? poller_backend_name(ctx->poller) : "unknown";
+}
+
+proxy_ctx_t *proxy_create_with_poller(const char *control_sock_path, const char *poller_backend) {
     proxy_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
 
-    ctx->poller = poller_create();
+    ctx->poller = poller_create_backend(poller_backend);
     if (!ctx->poller) {
         free(ctx);
         return NULL;
@@ -1796,13 +1939,137 @@ void proxy_destroy(proxy_ctx_t *ctx) {
     free(ctx);
 }
 
+static int parse_mux_uri(const char *uri, endpoint_t *ep_out, bool *use_shm, bool *use_dax,
+                         char *dax_path, size_t dax_cap) {
+    *use_shm = false;
+    *use_dax = false;
+    dax_path[0] = '\0';
+    if (strncmp(uri, "dax://", 6) == 0) {
+        const char *p = uri + 6;
+        const char *at = strchr(p, '@');
+        if (!at || at == p || at[1] == '\0') {
+            log_err("dax:// mux URI must be dax://<shared_file>@<doorbell_uri>: %s", uri);
+            return -1;
+        }
+        size_t plen = (size_t)(at - p);
+        if (plen >= dax_cap) return -1;
+        memcpy(dax_path, p, plen);
+        dax_path[plen] = '\0';
+        if (parse_endpoint(at + 1, ep_out) < 0 ||
+            ep_out->kind == EP_MUX || ep_out->kind == EP_FDPASS || ep_out->kind == EP_SHM) {
+            log_err("invalid doorbell URI in dax:// endpoint: %s", at + 1);
+            return -1;
+        }
+        *use_shm = true;
+        *use_dax = true;
+        return 0;
+    }
+    if (parse_endpoint(uri, ep_out) < 0 ||
+        ep_out->kind == EP_MUX || ep_out->kind == EP_FDPASS) {
+        return -1;
+    }
+    *use_shm = (ep_out->kind == EP_SHM);
+    return 0;
+}
+
+static bool verify_dax_mount(const char *path) {
+#if defined(__linux__)
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    if (!f) {
+        log_info("WARNING: cannot read /proc/self/mountinfo to verify virtio-fs -o dax for %s", path);
+        return false;
+    }
+    char line[1024];
+    size_t best_len = 0;
+    char best_mp[256] = {0};
+    char best_fstype[64] = {0};
+    char best_super_opts[256] = {0};
+
+    while (fgets(line, sizeof(line), f)) {
+        /* mountinfo fields: id parent major:minor root mount_point opts ... - fstype source super_opts */
+        char *sep = strstr(line, " - ");
+        if (!sep) continue;
+        *sep = '\0';
+        char *after = sep + 3;
+
+        /* Extract 5th whitespace-separated token (mount_point) before " - " */
+        char *tok = line;
+        char *mp = NULL;
+        for (int fld = 0; fld < 5; fld++) {
+            while (*tok == ' ') tok++;
+            char *sp = strchr(tok, ' ');
+            if (fld == 4) {
+                mp = tok;
+                if (sp) *sp = '\0';
+                break;
+            }
+            if (!sp) break;
+            tok = sp + 1;
+        }
+        if (!mp) continue;
+
+        size_t mplen = strlen(mp);
+        bool match = false;
+        if (mplen == 1 && mp[0] == '/') {
+            match = (path[0] == '/');
+        } else if (strncmp(path, mp, mplen) == 0 && (path[mplen] == '/' || path[mplen] == '\0')) {
+            match = true;
+        }
+        if (!match || mplen < best_len) continue;
+
+        char fstype[64] = {0}, src[128] = {0}, sopts[256] = {0};
+        if (sscanf(after, "%63s %127s %255s", fstype, src, sopts) >= 1) {
+            best_len = mplen;
+            strncpy(best_mp, mp, sizeof(best_mp) - 1);
+            strncpy(best_fstype, fstype, sizeof(best_fstype) - 1);
+            strncpy(best_super_opts, sopts, sizeof(best_super_opts) - 1);
+        }
+    }
+    fclose(f);
+
+    if (strcmp(best_fstype, "virtiofs") == 0) {
+        /* Check for ",dax" or "dax," or exact "dax" or "dax=" in super_opts */
+        bool has_dax = (strcmp(best_super_opts, "dax") == 0 ||
+                        strncmp(best_super_opts, "dax,", 4) == 0 ||
+                        strncmp(best_super_opts, "dax=", 4) == 0 ||
+                        strstr(best_super_opts, ",dax,") != NULL ||
+                        strstr(best_super_opts, ",dax=") != NULL ||
+                        (strlen(best_super_opts) >= 4 &&
+                         strcmp(best_super_opts + strlen(best_super_opts) - 4, ",dax") == 0));
+        if (has_dax) {
+            log_info("DAX verified: %s is on virtiofs (%s) with -o dax", path, best_mp);
+            return true;
+        }
+        log_err("WARNING: DAX path %s is on virtiofs (%s) WITHOUT '-o dax' (opts=%s) — cross-VM zero-copy SHM is NOT active!",
+                path, best_mp, best_super_opts);
+        return false;
+    }
+
+    log_info("WARNING: DAX path %s is on '%s' (%s), not virtiofs -o dax — OK for same-host testing, NOT cross-VM zero-copy SHM",
+             path, best_fstype[0] ? best_fstype : "unknown", best_mp[0] ? best_mp : "?");
+    return false;
+#else
+    (void)path;
+    /* On macOS host, the shared file is regular host filesystem mapped by krunkit --device virtio-fs,...,shmSize=... */
+    return true;
+#endif
+}
+
+static void warn_if_no_dax(proxy_ctx_t *ctx) {
+    if (ctx->mux.use_dax) {
+        ctx->mux.dax_verified = verify_dax_mount(ctx->mux.dax_path);
+    } else if (!ctx->mux.use_shm) {
+        log_info("WARNING: ORBMUX v2 running WITHOUT DAX SHM (using stream socket %s) — higher latency and VM-exits than dax://",
+                 ctx->mux.ep.raw);
+    }
+}
+
 int proxy_configure_mux_listen(proxy_ctx_t *ctx, const char *uri) {
-    if (parse_endpoint(uri, &ctx->mux.ep) < 0 ||
-        ctx->mux.ep.kind == EP_MUX || ctx->mux.ep.kind == EP_FDPASS) {
+    if (parse_mux_uri(uri, &ctx->mux.ep, &ctx->mux.use_shm, &ctx->mux.use_dax,
+                      ctx->mux.dax_path, sizeof(ctx->mux.dax_path)) < 0) {
         log_err("invalid --mux-listen endpoint: %s", uri);
         return -1;
     }
-    ctx->mux.use_shm = (ctx->mux.ep.kind == EP_SHM);
     if (ensure_mux_stream_buffers(ctx) < 0) return -1;
 
     int fd = create_listener(&ctx->mux.ep);
@@ -1813,22 +2080,24 @@ int proxy_configure_mux_listen(proxy_ctx_t *ctx, const char *uri) {
     fd_register(ctx, fd, FD_MUX_LISTENER, NULL, -1);
     (void)poller_set(ctx->poller, fd, ORB_POLL_READ);
     log_info("ORBMUX v2 %s tunnel listening on %s",
-             ctx->mux.use_shm ? "SHM-ring" : "stream", ctx->mux.ep.raw);
+             ctx->mux.use_dax ? "DAX-SHM" : (ctx->mux.use_shm ? "SHM-ring" : "stream"),
+             ctx->mux.ep.raw);
+    warn_if_no_dax(ctx);
     return 0;
 }
 
 int proxy_configure_mux_connect(proxy_ctx_t *ctx, const char *uri) {
-    if (parse_endpoint(uri, &ctx->mux.ep) < 0 ||
-        ctx->mux.ep.kind == EP_MUX || ctx->mux.ep.kind == EP_FDPASS) {
+    if (parse_mux_uri(uri, &ctx->mux.ep, &ctx->mux.use_shm, &ctx->mux.use_dax,
+                      ctx->mux.dax_path, sizeof(ctx->mux.dax_path)) < 0) {
         log_err("invalid --mux-connect endpoint: %s", uri);
         return -1;
     }
-    ctx->mux.use_shm = (ctx->mux.ep.kind == EP_SHM);
     if (ensure_mux_stream_buffers(ctx) < 0) return -1;
 
     ctx->mux.enabled = true;
     ctx->mux.is_server = false;
     ctx->mux.next_reconnect_ms = 0;
+    warn_if_no_dax(ctx);
     mux_try_connect(ctx);
     return 0;
 }

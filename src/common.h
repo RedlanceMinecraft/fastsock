@@ -16,15 +16,19 @@
 #define ORB_MAX_EXPORTS       256
 #define ORB_MAX_URI           256
 #define ORB_MAX_SVC_NAME      64
-#define ORB_RING_CAP          (256 * 1024)       /* 256 KiB per half-connection */
+#define ORB_RING_CAP          (256 * 1024)       /* 256 KiB scratch / direct buffer */
+#define ORB_STREAM_RING_CAP   (16 * 1024)        /* 16 KiB lazy per-stream overflow buffer */
+#define ORB_RING_POOL_MAX     16                 /* tiny slab cap (<= 256 KiB cached) */
 #define ORB_PIPE_TARGET_SZ    (1024 * 1024)      /* 1 MiB Linux splice pipe */
-#define ORB_MUX_INIT_WIN      (4 * 1024 * 1024)  /* 4 MiB per-stream mux window */
-#define ORB_MUX_WIN_REFILL    (1024 * 1024)      /* send WINDOW update every 1 MiB */
-#define ORB_MUX_MAX_FRAME     (256 * 1024)       /* 256 KiB max DATA frame payload */
-#define ORB_MUX_RX_CAP        (2 * 1024 * 1024)  /* 2 MiB mux tunnel ingress buffer */
-#define ORB_MUX_TX_CAP        (4 * 1024 * 1024)  /* 4 MiB mux tunnel egress ring */
-#define ORB_LISTEN_BACKLOG    512
-#define ORB_MAX_EVENTS        256
+#define ORB_MUX_INIT_WIN      (256 * 1024)       /* 256 KiB per-stream mux window (no bufferbloat) */
+#define ORB_MUX_WIN_REFILL    (64 * 1024)        /* send WINDOW update every 64 KiB */
+#define ORB_MUX_MAX_FRAME     (64 * 1024)        /* 64 KiB max DATA frame payload (low HoL latency) */
+#define ORB_MUX_RX_CAP        (1024 * 1024)      /* 1 MiB mux tunnel ingress buffer */
+#define ORB_MUX_TX_CAP        (1024 * 1024)      /* 1 MiB mux tunnel egress ring */
+#define ORB_MUX_TX_MAX_CAP    (4 * 1024 * 1024)  /* 4 MiB max control-frame burst cap */
+#define ORB_MUX_TX_PAUSE_AT   (256 * 1024)       /* pause DATA reads at 256 KiB queued */
+#define ORB_LISTEN_BACKLOG    4096
+#define ORB_MAX_EVENTS        1024
 
 typedef enum {
     EP_NONE = 0,
@@ -102,6 +106,7 @@ int create_listener(const endpoint_t *ep);
 int start_connect(const endpoint_t *ep, bool *in_progress);
 int set_nonblock_cloexec(int fd);
 void tune_stream_socket(int fd, ep_kind_t kind);
+void tune_tunnel_socket(int fd, ep_kind_t kind);
 void cleanup_listener_ep(const endpoint_t *ep);
 int send_fd_scm_rights(int sock_fd, int fd_to_send);
 int recv_fd_scm_rights(int sock_fd);
@@ -119,6 +124,8 @@ int load_config_file(const char *path, proxy_config_t *cfg);
 
 /* Engine lifecycle (src/engine.c) */
 proxy_ctx_t *proxy_create(const char *control_sock_path);
+proxy_ctx_t *proxy_create_with_poller(const char *control_sock_path, const char *poller_backend);
+const char *proxy_poller_name(const proxy_ctx_t *ctx);
 void proxy_destroy(proxy_ctx_t *ctx);
 int proxy_configure_mux_listen(proxy_ctx_t *ctx, const char *uri);
 int proxy_configure_mux_connect(proxy_ctx_t *ctx, const char *uri);

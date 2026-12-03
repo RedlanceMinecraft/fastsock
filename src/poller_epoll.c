@@ -8,15 +8,15 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 
-struct poller {
+typedef struct {
     int epfd;
     uint8_t *masks;
     size_t masks_cap;
     struct epoll_event *evbuf;
     int evbuf_cap;
-};
+} epoll_impl_t;
 
-static int ensure_mask_cap(poller_t *p, int fd) {
+static int epoll_ensure_mask_cap(epoll_impl_t *p, int fd) {
     if (fd < 0) return -1;
     if ((size_t)fd < p->masks_cap) return 0;
     size_t new_cap = p->masks_cap ? p->masks_cap * 2 : 1024;
@@ -29,15 +29,15 @@ static int ensure_mask_cap(poller_t *p, int fd) {
     return 0;
 }
 
-poller_t *poller_create(void) {
-    poller_t *p = calloc(1, sizeof(*p));
+static void *epoll_impl_create(void) {
+    epoll_impl_t *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->epfd = epoll_create1(EPOLL_CLOEXEC);
     if (p->epfd < 0) {
         free(p);
         return NULL;
     }
-    p->evbuf_cap = 512;
+    p->evbuf_cap = 1024;
     p->evbuf = malloc((size_t)p->evbuf_cap * sizeof(struct epoll_event));
     if (!p->evbuf) {
         close(p->epfd);
@@ -47,7 +47,8 @@ poller_t *poller_create(void) {
     return p;
 }
 
-void poller_destroy(poller_t *p) {
+static void epoll_impl_destroy(void *vp) {
+    epoll_impl_t *p = (epoll_impl_t *)vp;
     if (!p) return;
     if (p->epfd >= 0) close(p->epfd);
     free(p->masks);
@@ -55,8 +56,9 @@ void poller_destroy(poller_t *p) {
     free(p);
 }
 
-int poller_set(poller_t *p, int fd, uint32_t mask) {
-    if (ensure_mask_cap(p, fd) < 0) return -1;
+static int epoll_impl_set(void *vp, int fd, uint32_t mask) {
+    epoll_impl_t *p = (epoll_impl_t *)vp;
+    if (epoll_ensure_mask_cap(p, fd) < 0) return -1;
     uint8_t old = p->masks[fd];
     uint8_t want = (uint8_t)(mask & (ORB_POLL_READ | ORB_POLL_WRITE));
     if (old == want) return 0; /* 0-syscall fast path */
@@ -87,14 +89,16 @@ int poller_set(poller_t *p, int fd, uint32_t mask) {
     return 0;
 }
 
-void poller_del(poller_t *p, int fd) {
+static void epoll_impl_del(void *vp, int fd) {
+    epoll_impl_t *p = (epoll_impl_t *)vp;
     if (!p || fd < 0 || (size_t)fd >= p->masks_cap) return;
     if (p->masks[fd] == 0) return;
     (void)epoll_ctl(p->epfd, EPOLL_CTL_DEL, fd, NULL);
     p->masks[fd] = 0;
 }
 
-int poller_wait(poller_t *p, poll_event_t *events, int max_events, int timeout_ms) {
+static int epoll_impl_wait(void *vp, poll_event_t *events, int max_events, int timeout_ms) {
+    epoll_impl_t *p = (epoll_impl_t *)vp;
     if (max_events > p->evbuf_cap) {
         struct epoll_event *nb = realloc(p->evbuf, (size_t)max_events * sizeof(struct epoll_event));
         if (!nb) return -1;
@@ -118,5 +122,14 @@ int poller_wait(poller_t *p, poll_event_t *events, int max_events, int timeout_m
     }
     return n;
 }
+
+const poller_ops_t g_poller_epoll_ops = {
+    .name = "epoll",
+    .create = epoll_impl_create,
+    .destroy = epoll_impl_destroy,
+    .set = epoll_impl_set,
+    .del = epoll_impl_del,
+    .wait = epoll_impl_wait,
+};
 
 #endif

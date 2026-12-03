@@ -6,6 +6,7 @@ liborb_fastsock.so
 *.dSYM/
 tests/bench_native
 tests/unmodified_http_app
+tests/stress_10k
 
 # Local stack staging and sibling forks
 dist/

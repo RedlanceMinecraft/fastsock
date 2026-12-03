@@ -7,7 +7,7 @@ SRCS    := src/main.c src/addr.c src/config.c src/engine.c src/shm_ring.c
 ifeq ($(UNAME_S),Linux)
     CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -D_GNU_SOURCE
     LDFLAGS :=
-    SRCS    += src/poller_epoll.c
+    SRCS    += src/poller_linux.c src/poller_epoll.c src/poller_iouring.c
 else
     SRCS    += src/poller_kqueue.c
 endif
@@ -23,7 +23,7 @@ else
     FASTSOCK_LIBS := -pthread
 endif
 
-.PHONY: all clean test bench bench-fastsock docker-image
+.PHONY: all clean test stress bench bench-fastsock docker-image
 
 all: $(TARGET) $(FASTSOCK_LIB)
 
@@ -37,6 +37,17 @@ $(FASTSOCK_LIB): src/fastsock.c src/shm_ring.c src/shm_ring.h
 
 test: $(TARGET)
 	python3 tests/test_and_bench.py --mode test
+
+tests/stress_10k: tests/stress_10k.c
+	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -pthread tests/stress_10k.c -o tests/stress_10k
+
+stress: $(TARGET) tests/stress_10k
+	./tests/stress_10k ./$(TARGET) dax auto 4000 2000
+	./tests/stress_10k ./$(TARGET) shm auto 4000 2000
+	./tests/stress_10k ./$(TARGET) tcp auto 4000 2000
+	./tests/stress_10k ./$(TARGET) dax auto 30000 40000
+	./tests/stress_10k ./$(TARGET) shm auto 30000 40000
+	./tests/stress_10k ./$(TARGET) tcp auto 30000 40000
 
 tests/bench_native: tests/bench_native.c src/shm_ring.c src/shm_ring.h
 	$(CC) -std=c11 -O3 -Wall -Wextra -pthread -Isrc tests/bench_native.c src/shm_ring.c -o tests/bench_native
@@ -61,4 +72,4 @@ docker-image:
 	docker build -t orb-sockd:latest .
 
 clean:
-	rm -f $(TARGET) $(FASTSOCK_LIB) tests/bench_native tests/unmodified_http_app *.o
+	rm -f $(TARGET) $(FASTSOCK_LIB) tests/bench_native tests/unmodified_http_app tests/stress_10k *.o

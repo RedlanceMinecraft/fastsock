@@ -39,9 +39,23 @@ void tune_stream_socket(int fd, ep_kind_t kind) {
 #ifdef SO_NOSIGPIPE
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    if (kind == EP_TCP) {
+        /* Preserve OS TCP buffer autotuning so 10k+ concurrent sockets don't pin GiBs of kernel memory */
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    } else {
+        set_max_sockbuf(fd, SO_SNDBUF);
+        set_max_sockbuf(fd, SO_RCVBUF);
+    }
+}
+
+void tune_tunnel_socket(int fd, ep_kind_t kind) {
+    int one = 1;
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     set_max_sockbuf(fd, SO_SNDBUF);
     set_max_sockbuf(fd, SO_RCVBUF);
-
     if (kind == EP_TCP) {
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));

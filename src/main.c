@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 bool g_verbose = false;
 static proxy_ctx_t *g_ctx = NULL;
@@ -50,6 +51,27 @@ static void on_signal(int sig) {
     }
 }
 
+static void raise_nofile_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t target = 131072;
+    if (rl.rlim_max != RLIM_INFINITY && target > rl.rlim_max) {
+        target = rl.rlim_max;
+    }
+    if (rl.rlim_cur < target) {
+        rl.rlim_cur = target;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            /* Step down cleanly if kernel caps maxfilesperproc below 131072 */
+            static const rlim_t fallbacks[] = { 65536, 32768, 16384, 10240 };
+            for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+                if (rl.rlim_cur <= fallbacks[i]) continue;
+                rl.rlim_cur = fallbacks[i];
+                if (setrlimit(RLIMIT_NOFILE, &rl) == 0) break;
+            }
+        }
+    }
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "orb-sockd — Zero-copy / 0-RTT binary-mux socket proxy for OrbStack & Docker\n\n"
@@ -61,8 +83,13 @@ static void print_usage(const char *prog) {
         "                             export:svc->unix:///real.sock      (export over mux tunnel)\n"
         "                             unix:///in.sock->mux://svc         (mount from mux tunnel)\n"
         "  -c, --config FILE        Load routes/exports from config file (SIGHUP hot-reload)\n"
-        "  -L, --mux-listen URI     Listen for ORBMUX v1 tunnel (e.g. tcp://127.0.0.1:17440)\n"
-        "  -C, --mux-connect URI    Connect to ORBMUX v1 tunnel (e.g. tcp://host.orb.internal:17440)\n"
+        "  -L, --mux-listen URI     Listen for ORBMUX v2 tunnel:\n"
+        "                             dax:///run/orb-dax/mux.shm@vsock://any:17440  (cross-VM DAX SHM)\n"
+        "                             vsock://any:17440 | shm:///tmp/m.sock | tcp://127.0.0.1:17440\n"
+        "  -C, --mux-connect URI    Connect to ORBMUX v2 tunnel:\n"
+        "                             dax:///path/mux.shm@unix:///path/vsock.sock   (cross-VM DAX SHM)\n"
+        "                             unix:///path/vsock.sock | shm:///tmp/m.sock | tcp://host:17440\n"
+        "  -P, --poller BACKEND     Event poller backend: auto|io_uring|epoll|kqueue (default: auto)\n"
         "  -s, --ctl PATH           Control & JSON stats Unix socket path\n"
         "  -v, --verbose            Enable debug logging\n"
         "  -h, --help               Show this help\n",
@@ -75,6 +102,7 @@ int main(int argc, char **argv) {
         { "config",      required_argument, NULL, 'c' },
         { "mux-listen",  required_argument, NULL, 'L' },
         { "mux-connect", required_argument, NULL, 'C' },
+        { "poller",      required_argument, NULL, 'P' },
         { "ctl",         required_argument, NULL, 's' },
         { "verbose",     no_argument,       NULL, 'v' },
         { "help",        no_argument,       NULL, 'h' },
@@ -84,12 +112,13 @@ int main(int argc, char **argv) {
     const char *config_path = NULL;
     const char *mux_listen = NULL;
     const char *mux_connect = NULL;
+    const char *poller_backend = NULL;
     const char *ctl_path = NULL;
     const char *cli_specs[ORB_MAX_ROUTES + ORB_MAX_EXPORTS];
     size_t cli_spec_count = 0;
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "r:c:L:C:s:vh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "r:c:L:C:P:s:vh", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'r':
             if (cli_spec_count < (sizeof(cli_specs) / sizeof(cli_specs[0]))) {
@@ -105,6 +134,9 @@ int main(int argc, char **argv) {
         case 'C':
             mux_connect = optarg;
             break;
+        case 'P':
+            poller_backend = optarg;
+            break;
         case 's':
             ctl_path = optarg;
             break;
@@ -117,6 +149,8 @@ int main(int argc, char **argv) {
             return (opt == 'h') ? 0 : 1;
         }
     }
+
+    raise_nofile_limit();
 
     if (mux_listen && mux_connect) {
         log_err("cannot specify both --mux-listen and --mux-connect");
@@ -151,9 +185,10 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGUSR1, &sa, NULL);
 
-    proxy_ctx_t *ctx = proxy_create(ctl_path);
+    proxy_ctx_t *ctx = proxy_create_with_poller(ctl_path, poller_backend);
     if (!ctx) {
-        log_err("failed to initialize proxy context");
+        log_err("failed to initialize proxy context (poller=%s): %s",
+                poller_backend ? poller_backend : "auto", strerror(errno));
         return 1;
     }
     g_ctx = ctx;
@@ -171,7 +206,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    log_info("started (%zu routes, %zu exports)", cfg.route_count, cfg.export_count);
+    log_info("started (poller=%s, %zu routes, %zu exports)",
+             proxy_poller_name(ctx), cfg.route_count, cfg.export_count);
 
     for (;;) {
         int rc = proxy_run(ctx);
